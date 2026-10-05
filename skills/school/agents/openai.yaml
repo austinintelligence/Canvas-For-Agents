@@ -1,0 +1,4 @@
+interface:
+  display_name: "Canvas for Agents"
+  short_description: "Plan schoolwork and act on Canvas"
+  default_prompt: "Use $school to show what is due today and what needs attention this week."

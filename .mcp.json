@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "canvas": {
+      "title": "Canvas for Agents",
+      "description": "Check daily work, review courses, understand assignments, find resources, and safely act on Canvas.",
+      "cwd": ".",
+      "command": "canvas",
+      "args": ["mcp"]
+    }
+  }
+}

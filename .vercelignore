@@ -1,0 +1,10 @@
+target
+dist
+.git
+.env*
+.vercel
+.canvas-plans
+*.zip
+*.log
+.DS_Store
+._*

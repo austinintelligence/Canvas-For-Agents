@@ -1,0 +1,13 @@
+/target/
+/dist/
+/.vercel/
+.env
+.env.*
+!.env.example
+.canvas-plans/
+.DS_Store
+._*
+*.log
+.vercel
+.env*
+!.env.example

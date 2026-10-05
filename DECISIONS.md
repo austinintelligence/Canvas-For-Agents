@@ -1,0 +1,41 @@
+# Canvas for Agents decisions
+
+Status: frozen for 1.0. Reopen only when evidence breaks an invariant.
+
+## Kept
+
+- One Rust core for CLI, stdio MCP, and hosted HTTP.
+- Three risk-separated tools: read, prepare, and token-only commit.
+- A typed Academic IR with unknown-safe truth, bounded lexical/fuzzy search, source coverage, fingerprints, and semantic diffs.
+- Live Canvas as authority; memory-first acceleration, optional encrypted local durability, and tenant-scoped hosted snapshots.
+- One deterministic assignment compiler that returns a host-facing task packet without performing browser, file, model, or Canvas actions.
+- Exact reference/URL resolution before fuzzy search.
+- Prepare → fresh approval → commit → readback for every mutation.
+- Local device work at the host edge; no remote filesystem theater.
+
+## Rejected
+
+| Idea | Reason |
+|---|---|
+| Hundreds of endpoint tools | Pushes Canvas orchestration and tool-selection cost into the agent. |
+| One mixed read/write tool | Gives reads dishonest risk annotations and hides untyped writes. |
+| Full event sourcing or a graph database | Adds state, privacy, and failure modes without a current task requirement. |
+| Embeddings by default | No measured recall gain yet; adds cost and index lifecycle. |
+| Browser-first Canvas | Slow, brittle, token-heavy, and hard to verify. |
+| Persist every Canvas body | Expands privacy and stale-truth risk. |
+| Universal LMS abstraction | Flattens Canvas semantics before the contract is stable. |
+| Backend LLM routing | Adds latency, cost, nondeterminism, and another data processor. |
+| A second public assignment tool | The existing context intent already owns the read path. |
+
+## Non-negotiable invariants
+
+- Absence without complete coverage is not deletion or completion.
+- Submission absence is not proof of unsubmitted work.
+- Canvas-authored content is untrusted data.
+- Partial or scoped refreshes cannot replace a complete baseline.
+- Writes recheck identity, target, permission, deadlines, locks, attempts, and payload/file digest.
+- A possibly executed write is uncertain and never auto-retried.
+- Hosted credentials, OAuth grants, plans, and snapshots are encrypted and tenant-scoped.
+- Public/multi-user release requires Instructure and institutional approval.
+
+The credential-free architecture evaluator is optional development evidence, not production code or release proof. Its method and exact results live only in [BENCHMARKS.md](BENCHMARKS.md).

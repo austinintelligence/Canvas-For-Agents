@@ -1,0 +1,94 @@
+# Architecture
+
+```text
+user request
+  → school / canvas-setup skills
+  → school | school_prepare | school_commit
+  → shared MCP dispatcher
+  → App semantic workflows
+  → Academic Core + CanvasSession + approval store
+  → Canvas REST
+```
+
+The CLI binary, stdio MCP server, and Vercel function are thin hosts. `src/lib.rs` is the only implementation boundary. Stdio and Streamable HTTP call the same dispatcher, advertise the same three tool schemas, and return the same `canvas.agent.v2` envelope.
+
+## Ownership
+
+- `model.rs`: strict transport-neutral inputs, typed internal workflow inputs, and the v2 output envelope.
+- `mcp.rs`: three public schemas, truthful annotations, and semantic dispatch.
+- `app.rs`: status, changes, search, context, resources, profile, prepare/commit, target resolution, and orchestration.
+- `assignment.rs`: deterministic `canvas.assignment-task.v1` compilation and host routing.
+- `academic.rs`: typed Academic IR, unknown-safe truth, coverage, fingerprints, semantic diff, lexical/fuzzy index, and bounded context packing.
+- `academic_store.rs`: memory/default state, opt-in encrypted local snapshot, and encrypted tenant-scoped hosted compare-and-swap.
+- `canvas.rs`: Canvas HTTP, pagination, caches, reads/writes, multi-step upload/download, redirect handling, and session-token exchange.
+- `hosted_auth.rs`: OAuth discovery/PKCE, opaque grants, rotation/replay defense, revocation, tenant credential encryption, and public-origin validation.
+- `context.rs`: locked `canvas.student-context.v1` stable course facts; no credentials or dynamic grades/assignments.
+- `plan_store.rs`: owner-only local plans, token-bound encrypted Upstash approval records, claims, and uncertainty state.
+- `render.rs`: compact projections, HTML cleanup, shared redaction, and output bounds.
+- `config.rs`, `atomic.rs`, `browser.rs`: credential-provider and OS edges only.
+- `http.rs` and `api/mcp.rs`: hosted JSON-RPC/auth framing; no second Canvas engine.
+
+## Read path
+
+```text
+strict input
+  → exact ID/URL/course resolution
+  → bounded Canvas retrieval + pagination
+  → Academic IR normalization
+  → coverage/freshness/provenance
+  → optional snapshot swap and semantic diff
+  → compact projection + canonical redaction
+  → canvas.agent.v2
+```
+
+The live request is authoritative. A fresh snapshot may answer repeated fuzzy searches, but a miss always falls back to Canvas. Complete unscoped refreshes may advance the semantic baseline. Partial, capped, or course-scoped refreshes preserve the prior complete baseline and suppress removals; absence without coverage is not deletion.
+
+Local snapshots are memory-only unless explicitly enabled. Durable local ciphertext is atomically replaced and bound to a key in the OS vault. Hosted refreshes allocate a tenant-local Redis sequence before Canvas retrieval begins; tenant-bound ciphertext and compare-and-swap then prevent a slower older request from replacing a later-started refresh. Partial hosted comparisons invalidate the process cache so a concurrent remote advance forces a live read. Capture time is only a local/legacy fallback, and fingerprints exclude both time and sequence metadata.
+
+## Credential and network boundary
+
+Every environment produces the same `ActiveProfile { base_url, token, ... }`, but providers differ:
+
+- local OS vault or explicit private environment;
+- hosted per-user encrypted OAuth session.
+
+Hosted requests have no deployment-key/query-string bypass and no global Canvas credential fallback. The base origin must be HTTPS, resolve only to permitted public addresses, and is DNS-pinned into the request client. Canvas bearer authorization is attached only to same-origin API requests. Redirects are followed manually with a bounded hop count; external file URLs use a separate pinned client and never receive the Canvas token.
+
+Local explicitly configured Canvas origins may be private because self-hosted schools exist. That exception is not available in hosted multi-tenant input.
+
+## Write path
+
+```text
+school_prepare(typed actions)
+  → live target/user/readiness resolution
+  → immutable expiring plan
+  → user sees exact preview and freshly approves
+  → school_commit(plan token only)
+  → atomic claim + live invariant recheck
+  → durable uncertain marker
+  → allowlisted Canvas write
+  → operation-specific readback
+```
+
+The commit schema cannot alter the prepared action. Changed identity, target, content/file digest, permission, deadline, attempt, or lock invalidates the plan. Uncertain writes are never automatically retried. Hosted writes fail closed without shared plan state. Deletion is unsupported.
+
+Canvas upload is a three-step protocol. The final redirect or `Location` value must resolve to a safe same-origin Canvas API resource, and a successful terminal file ID is required. Downloads use bounded redirects, per-hop destination validation, a 2 GiB limit, and atomic local replacement.
+
+## Hosted OAuth lifecycle
+
+Access and refresh tokens are opaque server-side records bound to a grant, client, resource, and encrypted Canvas session. Refresh is single-use. Claim, sibling replacement, used-refresh marker, grant TTL, and revocation are coordinated atomically in Redis. Concurrent reuse or revocation invalidates the whole grant; post-claim uncertainty revokes conservatively. Legacy unbound sessions require reconnect instead of being silently promoted.
+
+## Platform edges
+
+Only these vary:
+
+- credential storage/injection;
+- stdio process lifecycle versus Vercel HTTP framing;
+- local atomic files versus Upstash state;
+- the installed browser and local filesystem.
+
+Device save/open/remember/maintenance and local file-path upload stay in the CLI/host. The remote schema does not pretend a serverless function has hands.
+
+Assignment `context` uses `App::assignment_context`, not the generic entity reader. It performs one context read, optionally adds placement, and compiles a typed task with one route. Browser, download, artifact, model, and submission work stays at the host edge.
+
+The credential-free architecture evaluator is behind Cargo's opt-in `eval` feature and is absent from ordinary library, CLI, MCP, and hosted builds.
