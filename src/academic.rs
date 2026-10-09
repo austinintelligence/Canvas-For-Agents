@@ -406,7 +406,7 @@ fn snapshot_from_canvas_at(course_values: &[Value], item_values: &[Value], warni
                     available_from: optional_string(value, "unlock_at"),
                     available_until: optional_string(value, "lock_at"),
                     published: value.get("published").and_then(Value::as_bool),
-                    points: value.get("points").or_else(|| value.get("points_possible")).and_then(Value::as_u64).and_then(|points| u32::try_from(points).ok()),
+                    points: value.get("points").or_else(|| value.get("points_possible")).and_then(whole_number),
                     submission: evidence,
                     module_ids,
                     source: source.clone(),
@@ -460,7 +460,13 @@ fn value_id(value: &Value) -> Option<String> {
     value.get("id").and_then(string_value).or_else(|| value.get("reference").and_then(Value::as_str).and_then(|reference| reference.rsplit(':').next()).filter(|id| !id.is_empty()).map(ToOwned::to_owned))
 }
 fn string_value(value: &Value) -> Option<String> {
-    value.as_str().map(ToOwned::to_owned).or_else(|| value.as_i64().map(|number| number.to_string())).or_else(|| value.as_u64().map(|number| number.to_string()))
+    // Canvas sends scores and points as floats (12.0, 8.5); f64 formatting prints 12.0 as "12".
+    value.as_str().map(ToOwned::to_owned).or_else(|| value.as_i64().map(|number| number.to_string())).or_else(|| value.as_u64().map(|number| number.to_string())).or_else(|| value.as_f64().filter(|number| number.is_finite()).map(|number| number.to_string()))
+}
+/// A non-negative whole number sent as an integer or as an integral float (Canvas sends `10.0`).
+/// Fractional values stay unknown rather than being silently rounded.
+fn whole_number(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|number| u32::try_from(number).ok()).or_else(|| value.as_f64().filter(|number| number.is_finite() && *number >= 0.0 && number.fract() == 0.0 && *number <= f64::from(u32::MAX)).map(|number| number as u32))
 }
 fn submission_from_canvas(value: &Value, source: Option<String>) -> Option<SubmissionEvidence> {
     if value.get("submission_evidence").and_then(Value::as_str) == Some("unavailable") {
@@ -474,7 +480,7 @@ fn submission_from_canvas(value: &Value, source: Option<String>) -> Option<Submi
         Some(_) => Some(SubmissionState::Unknown),
         None => None,
     };
-    let attempt = value.get("attempt").and_then(Value::as_u64).and_then(|attempt| u32::try_from(attempt).ok());
+    let attempt = value.get("attempt").and_then(whole_number);
     (state.is_some() || attempt.is_some()).then(|| SubmissionEvidence { state, submitted_at: optional_string(value, "submitted_at"), grade: value.get("score").and_then(string_value), attempt, source })
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -688,6 +694,14 @@ fn default_schema() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canvas_float_numbers_are_read() {
+        assert_eq!(whole_number(&serde_json::json!(12.0)), Some(12));
+        assert_eq!(whole_number(&serde_json::json!(12)), Some(12));
+        assert_eq!(whole_number(&serde_json::json!(2.5)), None);
+        assert_eq!(string_value(&serde_json::json!(8.5)).as_deref(), Some("8.5"));
+        assert_eq!(string_value(&serde_json::json!(12.0)).as_deref(), Some("12"));
+    }
     fn assignment() -> Assignment {
         Assignment { id: "a1".into(), course_id: "c1".into(), name: "Lab report".into(), due_at: None, available_from: None, available_until: None, published: Some(true), points: Some(10), submission: None, module_ids: vec![], source: None }
     }

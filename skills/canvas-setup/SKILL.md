@@ -1,6 +1,6 @@
 ---
 name: canvas-setup
-description: "Set up or repair Canvas for Agents through a short conversational routine. Use after first install, when a school tool result has error.code auth_required or config_error, or when the user asks to connect, reconnect, verify, or change their Canvas school. Do not use for ordinary schoolwork after the connection is ready."
+description: "Set up or repair Canvas for Agents through a short conversational routine. Use after first install, when a school tool result has error.code auth_required or setup_required, or when the user asks to connect, reconnect, verify, or change their Canvas school. Do not use for ordinary schoolwork after the connection is ready."
 ---
 
 # Set Up Canvas

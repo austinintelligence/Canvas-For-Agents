@@ -235,7 +235,7 @@ impl CanvasSession {
                         Ok(values) => values,
                         Err(error) if is_optional_source_error(&error) => {
                             warnings.push(format!("{}: assignments could not be read ({})", course_title, error));
-                            Arc::from(Vec::<Value>::new().into_boxed_slice())
+                            return Ok((Vec::new(), warnings, Some(error)));
                         }
                         Err(error) => return Err(error),
                     };
@@ -246,17 +246,24 @@ impl CanvasSession {
                     if compacted.iter().any(|item| item.get("submission_evidence").and_then(Value::as_str) == Some("unavailable")) {
                         warnings.push(format!("assignments in {course_title}: submission data unavailable; workflow is unknown"));
                     }
-                    Ok::<(Vec<Value>, Vec<String>), AppError>((compacted, warnings))
+                    Ok::<(Vec<Value>, Vec<String>, Option<AppError>), AppError>((compacted, warnings, None))
                 })
             })
             .collect::<Vec<_>>();
+        let job_count = jobs.len();
         let batches = stream::iter(jobs).buffer_unordered(4).collect::<Vec<_>>().await;
         let mut items = Vec::new();
         let mut warnings = Vec::new();
+        let mut failures = Vec::new();
         for batch in batches {
-            let (mut values, batch_warnings) = batch?;
+            let (mut values, batch_warnings, failure) = batch?;
             items.append(&mut values);
             warnings.extend(batch_warnings);
+            failures.extend(failure);
+        }
+        // One unreadable course is a partial answer; every course failing is not "nothing due".
+        if job_count > 0 && failures.len() == job_count {
+            return Err(failures.swap_remove(0));
         }
         items.sort_by(|left, right| left.get("due").and_then(Value::as_str).unwrap_or("").cmp(right.get("due").and_then(Value::as_str).unwrap_or("")).then_with(|| left.get("title").and_then(Value::as_str).unwrap_or("").cmp(right.get("title").and_then(Value::as_str).unwrap_or(""))));
         warnings.sort();
@@ -1318,7 +1325,7 @@ fn session_handoff_error() -> AppError {
 }
 fn session_status_error(status: StatusCode) -> AppError {
     match status {
-        StatusCode::UNAUTHORIZED => AppError::Unauthenticated,
+        StatusCode::UNAUTHORIZED => AppError::TokenRejected,
         StatusCode::FORBIDDEN => AppError::PermissionDenied("Canvas did not permit a browser session.".to_string()),
         StatusCode::NOT_FOUND => AppError::NotFound("Canvas browser session is unavailable.".to_string()),
         _ => AppError::Http { status: status.as_u16(), message: "Canvas could not create a browser session.".to_string() },
@@ -1392,7 +1399,13 @@ fn compact_assignment(value: &Value, course_id: &str, course_title: &str) -> Val
     let submission_evidence = if submission_has_evidence(value.get("submission")) { "included" } else { "unavailable" };
     let submission = value.get("submission").cloned().unwrap_or(Value::Null);
     let status = submission.get("workflow_state").and_then(Value::as_str).or_else(|| submission.get("status").and_then(Value::as_str)).unwrap_or("unknown");
-    let missing = value.get("missing").and_then(Value::as_bool) == Some(true) || submission.get("missing").and_then(Value::as_bool) == Some(true) || (submission_evidence == "included" && matches!(status, "unsubmitted" | "pending") && value.get("due_at").and_then(Value::as_str).and_then(parse_canvas_time).is_some_and(|due| due < Utc::now()));
+    // Canvas's own flag is authoritative; the past-due guess applies only when Canvas is silent, and
+    // never to excused work or assignments that take no online submission.
+    let excused = value.get("excused").or_else(|| submission.get("excused")).and_then(Value::as_bool) == Some(true);
+    let offline = value.get("submission_types").and_then(Value::as_array).is_some_and(|types| !types.is_empty() && types.iter().all(|kind| matches!(kind.as_str(), Some("none" | "on_paper" | "not_graded"))));
+    let canvas_missing = submission.get("missing").or_else(|| value.get("missing")).and_then(Value::as_bool);
+    let past_due = value.get("due_at").and_then(Value::as_str).and_then(parse_canvas_time).is_some_and(|due| due < Utc::now());
+    let missing = !excused && canvas_missing.unwrap_or(!offline && submission_evidence == "included" && status == "unsubmitted" && past_due);
     let workflow = match status {
         "pending" | "pending_review" => "pending_review",
         "submitted" => "submitted",
@@ -1663,6 +1676,26 @@ mod tests {
         let empty = compact_assignment(&json!({"id":"1","name":"Task","submission":{}}), "10", "Class");
         assert_eq!(empty["workflow"], "unknown");
         assert_eq!(empty["submission_evidence"], "unavailable");
+    }
+    #[test]
+    fn missing_trusts_canvas_and_skips_excused_and_offline_work() {
+        let past = "2020-01-01T00:00:00Z";
+        let item = |extra: Value| {
+            let mut value = json!({"id":"1","name":"Lab","due_at":past,"submission_types":["online_upload"],"submission":{"workflow_state":"unsubmitted","attempt":null}});
+            for (key, field) in extra.as_object().unwrap() {
+                if key == "submission" {
+                    value["submission"].as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+                } else {
+                    value[key] = field.clone();
+                }
+            }
+            compact_assignment(&value, "10", "Biology")["missing"].as_bool()
+        };
+        assert_eq!(item(json!({})), Some(true), "past due, unsubmitted, Canvas silent: heuristic applies");
+        assert_eq!(item(json!({"submission":{"missing":false}})), Some(false), "Canvas saying not missing wins");
+        assert_eq!(item(json!({"submission":{"excused":true}})), Some(false));
+        assert_eq!(item(json!({"submission_types":["on_paper"]})), Some(false));
+        assert_eq!(item(json!({"submission":{"workflow_state":"pending_review"}})), Some(false), "submitted work awaiting review is not missing");
     }
     #[test]
     fn readiness_rejects_future_unlock_and_bad_extension() {

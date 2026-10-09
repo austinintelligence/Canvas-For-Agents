@@ -20,14 +20,25 @@ pub struct ConfigFile {
     #[serde(default)]
     pub default_profile: Option<String>,
 }
+/// Per-user application folders. New installs use a neutral `canvas-for-agents` namespace; an
+/// install that already has data under the original `com.openai.canvas-lms` folders keeps using
+/// them, so upgrading never strands saved profiles, plans, or course context.
+pub(crate) fn project_dirs() -> Option<ProjectDirs> {
+    let current = ProjectDirs::from("", "", "canvas-for-agents");
+    let legacy = ProjectDirs::from("com", "openai", "canvas-lms");
+    match (current, legacy) {
+        (Some(current), Some(legacy)) if !current.config_dir().exists() && legacy.config_dir().exists() => Some(legacy),
+        (current, legacy) => current.or(legacy),
+    }
+}
 pub fn config_dir() -> Option<PathBuf> {
-    ProjectDirs::from("com", "openai", "canvas-lms").map(|dirs| dirs.config_dir().to_path_buf())
+    project_dirs().map(|dirs| dirs.config_dir().to_path_buf())
 }
 pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("profiles.json"))
 }
 pub fn plans_dir() -> Option<PathBuf> {
-    ProjectDirs::from("com", "openai", "canvas-lms").map(|dirs| dirs.data_local_dir().join("plans"))
+    project_dirs().map(|dirs| dirs.data_local_dir().join("plans"))
 }
 pub(crate) fn hosted_store() -> Result<Option<(reqwest::Client, String, String)>, String> {
     for (url_name, token_name) in [("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"), ("KV_REST_API_URL", "KV_REST_API_TOKEN")] {
@@ -102,17 +113,16 @@ pub fn normalize_base_url(raw: &str) -> Result<String, AppError> {
     if url.scheme() != "https" && !(url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"))) {
         return Err(AppError::Config("Canvas needs a secure web address.".to_string()));
     }
+    // Canvas is served from the origin root; a pasted course or dashboard link keeps only the origin.
     url.set_query(None);
     url.set_fragment(None);
-    let path = url.path().trim_end_matches('/').to_string();
-    url.set_path(&path);
+    url.set_path("");
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
 pub fn keyring_entry(profile: &str) -> Result<Entry, AppError> {
     Entry::new(SERVICE, profile).map_err(|error| AppError::Config(format!("The computer could not open its secure token store: {error}")))
 }
 pub fn load_active() -> Result<Option<ActiveProfile>, AppError> {
-    let config = load_file()?;
     let env_base = non_empty_env("CANVAS_BASE_URL");
     let env_token = non_empty_env("CANVAS_ACCESS_TOKEN");
     let env_profile = non_empty_env("CANVAS_PROFILE");
@@ -124,17 +134,19 @@ pub fn load_active() -> Result<Option<ActiveProfile>, AppError> {
         }
         return Ok(Some(ActiveProfile { name: env_profile.unwrap_or_else(|| "environment".to_string()), base_url, token, user: None, timezone: None }));
     }
+    // Environment credentials win before the profile file is parsed, so a damaged file cannot block them.
+    let config = load_file()?;
     let name = env_profile.or(config.default_profile).or_else(|| config.profiles.keys().next().cloned());
     let Some(name) = name else {
         return Ok(None);
     };
     let Some(summary) = config.profiles.get(&name) else {
-        return Err(AppError::Config(format!("The Canvas profile \"{name}\" is not saved. Run canvas auth login.")));
+        return Err(AppError::Config(format!("The Canvas profile \"{name}\" is not saved. Run canvas auth setup.")));
     };
     let entry = keyring_entry(&name)?;
-    let token = entry.get_password().map_err(|_| AppError::Config(format!("The token for \"{name}\" is not available. Run canvas auth login.")))?;
+    let token = entry.get_password().map_err(|_| AppError::Config(format!("The token for \"{name}\" is not available. Run canvas auth setup.")))?;
     if token.trim().is_empty() {
-        return Err(AppError::Config(format!("The token for \"{name}\" is empty. Run canvas auth login.")));
+        return Err(AppError::Config(format!("The token for \"{name}\" is empty. Run canvas auth setup.")));
     }
     Ok(Some(ActiveProfile { name, base_url: normalize_base_url(&summary.base_url)?, token, user: summary.user.clone(), timezone: summary.timezone.clone() }))
 }
@@ -210,6 +222,13 @@ fn restrict_directory(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::non_empty_value;
+    #[test]
+    fn pasted_canvas_links_reduce_to_the_school_origin() {
+        assert_eq!(super::normalize_base_url("https://school.instructure.com/courses/123/assignments?x=1#top").unwrap(), "https://school.instructure.com");
+        assert_eq!(super::normalize_base_url(" https://School.Instructure.com/ ").unwrap(), "https://school.instructure.com");
+        assert!(super::normalize_base_url("http://school.instructure.com").is_err(), "plain http is only allowed for loopback");
+        assert!(super::normalize_base_url("https://user:pass@school.instructure.com").is_err());
+    }
     #[test]
     fn blank_environment_values_are_not_configuration() {
         assert_eq!(non_empty_value(Some(String::new())), None);

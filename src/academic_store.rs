@@ -5,7 +5,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use chrono::DateTime;
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -214,7 +213,7 @@ fn snapshot_timestamp(snapshot: &AcademicSnapshot) -> i64 {
     snapshot.captured_at.as_deref().and_then(|captured_at| DateTime::parse_from_rfc3339(captured_at).ok()).and_then(|captured_at| captured_at.timestamp_nanos_opt()).unwrap_or(0)
 }
 fn local_backend(tenant: &str) -> Result<Backend, String> {
-    let directories = ProjectDirs::from("com", "openai", "canvas-lms").ok_or_else(|| "this computer has no application-data directory".to_string())?;
+    let directories = crate::config::project_dirs().ok_or_else(|| "this computer has no application-data directory".to_string())?;
     let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, tenant).map_err(|error| format!("could not open the snapshot key vault: {error}"))?;
     let raw_key = match entry.get_password() {
         Ok(value) => value,

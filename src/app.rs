@@ -28,6 +28,8 @@ use uuid::Uuid;
 pub enum AppError {
     #[error("Canvas setup problem: {0}")]
     Config(String),
+    #[error("Canvas setup needs attention: {0}")]
+    Setup(String),
     #[error("Canvas is not connected yet. Run `canvas auth setup` on this computer, or connect through your app's Canvas for Agents connector.")]
     Unauthenticated,
     #[error("Canvas rejected the saved access token; it may have expired or been revoked. Reconnect Canvas with a new token.")]
@@ -142,9 +144,21 @@ impl App {
             return Ok(session);
         }
         if let Some(error) = &self.inner.startup_error {
-            return Err(AppError::Config(error.clone()));
+            return Err(AppError::Setup(error.clone()));
         }
         Err(AppError::Unauthenticated)
+    }
+    /// True when a Canvas session could be built from the saved or environment credentials.
+    pub fn is_ready(&self) -> bool {
+        self.inner.session.is_some()
+    }
+    /// Whether two apps were built from the same Canvas origin and token (compared, never exposed).
+    pub fn same_credentials(&self, other: &App) -> bool {
+        match (self.inner.profile.as_ref(), other.inner.profile.as_ref()) {
+            (Some(left), Some(right)) => left.base_url == right.base_url && left.token == right.token,
+            (None, None) => true,
+            _ => false,
+        }
     }
     fn profile(&self) -> Result<&ActiveProfile, AppError> {
         self.inner.profile.as_ref().ok_or(AppError::Unauthenticated)
@@ -580,8 +594,8 @@ impl App {
         if input.actions.is_empty() {
             return Err(AppError::InvalidInput("plan needs at least one action".to_string()));
         }
-        if input.actions.len() > 50 {
-            return Err(AppError::InvalidInput("a plan can contain at most 50 actions".to_string()));
+        if input.actions.len() > 16 {
+            return Err(AppError::InvalidInput("a plan can contain at most 16 actions".to_string()));
         }
         let session = self.session()?;
         let profile = self.profile()?;
@@ -782,7 +796,7 @@ impl App {
         let mut completed_hidden = 0_usize;
         if !input.include_completed {
             assignments.retain(|item| {
-                let completed = matches!(item.get("status").and_then(Value::as_str), Some("submitted" | "graded"));
+                let completed = matches!(item.get("status").and_then(Value::as_str), Some("submitted" | "graded" | "pending_review" | "complete")) || item.get("excused").and_then(Value::as_bool) == Some(true);
                 if completed {
                     completed_hidden += 1;
                 }
