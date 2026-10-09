@@ -169,7 +169,7 @@ impl CanvasSession {
         {
             return Ok(Arc::clone(&entry.values));
         }
-        let values = self.collect("/api/v1/courses", &[pair("enrollment_state", "active"), pair("per_page", "100")], limit).await?;
+        let values = self.collect("/api/v1/courses", &[pair("enrollment_state", "active"), pair("include[]", "teachers"), pair("per_page", "100")], limit).await?;
         let values: Arc<[Value]> = Arc::from(values.into_boxed_slice());
         *self.course_cache.write().await = Some(CacheEntry { fetched: Instant::now(), limit, values: Arc::clone(&values) });
         Ok(values)

@@ -167,7 +167,7 @@ impl App {
         let timezone = self.inner.profile.as_ref().and_then(|profile| profile.timezone.as_deref());
         (canvas::profile_today(timezone) - ChronoDuration::days(days)).to_string()
     }
-    pub async fn profile_context(&self) -> Result<OperationResult, AppError> {
+    pub async fn profile_context(&self, include_past: bool) -> Result<OperationResult, AppError> {
         let profile = self.profile()?;
         let courses = self.session()?.active_courses(100).await?;
         let (saved, warnings) = if !durable_context_enabled(profile) {
@@ -180,13 +180,15 @@ impl App {
             }
         };
         let local = durable_context_enabled(profile);
+        let shown = courses.iter().filter(|course| include_past || !course_has_ended(course)).collect::<Vec<_>>();
         let data = json!({
             "profile": profile.name,
             "base_url": profile.base_url,
             "user": profile.user,
             "timezone": profile.timezone,
-            "active_course_count": courses.len(),
-            "courses": courses.iter().map(course_summary).collect::<Vec<_>>(),
+            "active_course_count": shown.len(),
+            "past_courses_hidden": courses.len() - shown.len(),
+            "courses": shown.iter().map(|course| course_summary(course)).collect::<Vec<_>>(),
             // What this connection can do, so agents need not guess from errors.
             "capabilities": {
                 "mode": if local { "local" } else { "hosted" },
@@ -196,7 +198,7 @@ impl App {
             },
             "student_context": saved,
         });
-        let text = format!("Canvas profile {} is ready: {} active course(s), {} remembered.", profile.name, courses.len(), saved.as_ref().map_or(0, |value| value.courses.len()));
+        let text = format!("Canvas profile {} is ready: {} active course(s), {} remembered.", profile.name, shown.len(), saved.as_ref().map_or(0, |value| value.courses.len()));
         Ok(OperationResult { text, data, artifacts: Vec::new(), warnings, next_action: None })
     }
     pub async fn remember_context(&self, course: String, alias: Option<String>, period: Option<String>, source: Option<String>, confidence: Option<f32>) -> Result<OperationResult, AppError> {
@@ -1124,18 +1126,22 @@ impl App {
         Ok(Some((items, source.warnings)))
     }
 }
-/// What an agent sees about each active course in `profile`, so it can scope later calls with
-/// `course=` instead of guessing. Course data is the student's own, but every field here is sent
-/// to the agent host on every profile call.
+/// A course whose end date or concluded state has passed; hidden from `profile` unless `include_past`.
+fn course_has_ended(course: &Value) -> bool {
+    let ended = |key: &str| course.get(key).and_then(Value::as_str).and_then(|value| DateTime::parse_from_rfc3339(value).ok()).is_some_and(|end| end < Utc::now());
+    course.get("workflow_state").and_then(Value::as_str) == Some("completed") || course.get("concluded").and_then(Value::as_bool) == Some(true) || ended("end_at")
+}
+/// What an agent sees about each course: reference, name, code, teachers, and dates.
 fn course_summary(course: &Value) -> Value {
     let id = course.get("id").and_then(Value::as_str).unwrap_or_default();
-    // TODO(contributor): decide which fields to expose. Canvas course objects also carry
-    // `course_code` (e.g. "BIO-101"), `enrollment_term_id`, `start_at`/`end_at`, and, when requested,
-    // teacher names. Codes help disambiguate similar names; dates help skip finished courses;
-    // teacher names are third-party personal data. Keep `reference` so results stay resolvable.
+    let teachers = course.get("teachers").and_then(Value::as_array).into_iter().flatten().filter_map(|teacher| teacher.get("display_name").or_else(|| teacher.get("name")).and_then(Value::as_str)).map(|name| render::compact_text(name, 80)).collect::<Vec<_>>();
     json!({
         "reference": format!("course:{id}"),
         "name": course.get("name").and_then(Value::as_str),
+        "code": course.get("course_code").and_then(Value::as_str),
+        "teachers": teachers,
+        "start_at": course.get("start_at").and_then(Value::as_str),
+        "end_at": course.get("end_at").and_then(Value::as_str),
     })
 }
 /// Resolve one course scope. Precedence: exact ID (bare or `course:ID`), then exact
@@ -2240,6 +2246,15 @@ mod tests {
         let action = ActionInput { op: "submit".into(), target: "assignment:2".into(), text: Some("response".into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() };
         let postcondition = verify_postcondition(&action, &json!({"id":"receipt"}), &json!({"submission":{"id":"50","attempt":1,"workflow_state":"submitted"}}));
         assert!(postcondition.verified);
+    }
+    #[test]
+    fn profile_hides_ended_courses_and_shows_codes_and_teachers() {
+        let old = json!({"id":"1","name":"Old","end_at":"2020-01-01T00:00:00Z"});
+        let current = json!({"id":"2","name":"Biology","course_code":"BIO-101","teachers":[{"display_name":"Ms. Rivera"}]});
+        assert!(course_has_ended(&old) && !course_has_ended(&current));
+        assert!(course_has_ended(&json!({"id":"3","workflow_state":"completed"})));
+        let summary = course_summary(&current);
+        assert_eq!((summary["code"].as_str(), summary["teachers"][0].as_str()), (Some("BIO-101"), Some("Ms. Rivera")));
     }
     #[test]
     fn semantic_changes_carry_titles_and_resolvable_references() {

@@ -90,7 +90,7 @@ pub(crate) async fn call_school(app: App, mut input: SchoolInput) -> Result<crat
             let path = input.path.ok_or_else(|| AppError::InvalidInput("raw needs path".to_string()))?;
             app.api(ApiInput { path, params: input.params, select: input.select, limit: input.limit, save_to: None }).await
         }
-        "profile" => app.profile_context().await,
+        "profile" => app.profile_context(input.include_past).await,
         _ => Err(AppError::InvalidInput("intent must be status, changes, search, context, resources, raw, or profile".to_string())),
     }
 }
@@ -333,6 +333,7 @@ fn school_schema() -> Value {
             "depth": {"type":["integer","null"],"minimum":0,"maximum":2,"description":"intent=context only: 0 skips module placement for a faster read; 1 (default) includes it."},
             "path": optional_string("intent=raw only: same-origin read-only path starting with /api/v1/. Put query values in params."),
             "params": {"type":"object","additionalProperties":{"type":"string"},"maxProperties":32,"description":"intent=raw only: query parameters for path."},
+            "include_past": {"type":["boolean","null"],"description":"intent=profile only: also list courses that have ended or concluded (hidden by default)."},
             "limit": {"type":["integer","null"],"minimum":1,"maximum":100,"description":"Maximum items to return (default 20)."}
         }),
         &["intent"],

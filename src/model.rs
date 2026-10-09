@@ -33,6 +33,8 @@ pub struct SchoolInput {
     pub params: BTreeMap<String, String>,
     #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub include_past: bool,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]

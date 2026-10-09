@@ -12,7 +12,7 @@ one plugin → school/setup skills → three MCP tools → one Rust core → Can
 
 `school(intent, query?, course?, from?, to?, mode?, select?, depth?, path?, params?, limit?)` is read-only. Intents are:
 
-- `profile`: non-secret connection facts, active courses with references, and capabilities (local or hosted, file uploads, remembered aliases);
+- `profile`: non-secret connection facts, current courses with references, codes, teacher names, and dates (ended courses are hidden unless `include_past=true`), and capabilities (local or hosted, file uploads, remembered aliases);
 - `status`: `today`, `new`, `grades`, `missing`, `overdue`, `week`, or `unfinished`;
 - `changes`: semantic changes (with title, course, and a resolvable reference) plus live activity and to-do evidence;
 - `search`: bounded, typo-tolerant discovery;
