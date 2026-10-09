@@ -1424,6 +1424,14 @@ fn compact_planner_item(value: &Value) -> Value {
     if let Some(details) = value.get("details").and_then(Value::as_str) {
         item["summary"] = Value::String(render::compact_text(details, 240));
     }
+    // The assignment id (joins to the assignment list) and the instructor-comment flag. Canvas has used both
+    // `has_feedback` and `with_feedback` for the flag, so either is read.
+    if let Some(id) = plannable.and_then(|plannable| plannable.get("id")) {
+        item["plannable_id"] = id.clone();
+    }
+    if let Some(flag) = value.get("submissions").and_then(|submissions| submissions.get("has_feedback").or_else(|| submissions.get("with_feedback"))).and_then(Value::as_bool) {
+        item["has_feedback"] = Value::Bool(flag);
+    }
     if let Some(url) = plannable.and_then(|item| item.get("html_url")).or_else(|| value.get("html_url")) {
         item["url"] = url.clone();
     }
@@ -1560,6 +1568,16 @@ pub(crate) fn profile_today(timezone: Option<&str>) -> NaiveDate {
 mod tests {
     use super::*;
     use crate::test_support::{MockResponse, mock_canvas};
+    #[test]
+    fn planner_items_carry_the_assignment_id_and_comment_flag() {
+        let live = json!({"plannable_type":"assignment","plannable_date":"2026-10-06T04:59:00Z","course_id":110796,"context_name":"Biology","plannable":{"id":2734251,"title":"De-extinction","due_at":"2026-10-06T04:59:00Z","points_possible":20.0},"submissions":{"submitted":true,"graded":true,"has_feedback":true,"missing":false}});
+        let item = compact_planner_item(&live);
+        assert_eq!(item["plannable_id"], json!(2734251));
+        assert_eq!(item["has_feedback"], json!(true));
+        let docs_shape = json!({"plannable_type":"assignment","plannable":{"id":7},"submissions":{"with_feedback":false}});
+        assert_eq!(compact_planner_item(&docs_shape)["has_feedback"], json!(false), "docs spelling is read too");
+        assert!(compact_planner_item(&json!({"plannable_type":"assignment","submissions":false})).get("has_feedback").is_none(), "no submission data means no claim");
+    }
     #[test]
     fn disabled_course_tabs_are_empty_not_incomplete() {
         let mut warnings = Vec::new();

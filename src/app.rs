@@ -825,6 +825,9 @@ impl App {
                 !completed
             });
         }
+        if let Some(query) = input.query.as_deref().filter(|query| !query.trim().is_empty()) {
+            assignments.retain(|item| render::match_score(query, item) > 0);
+        }
         let total_assignments = assignments.len();
         if let Some(warning) = truncation_warning("assignments due that day", total_assignments, limit) {
             warnings.push(warning);
@@ -846,6 +849,9 @@ impl App {
             }
         }
         warnings.sort();
+        if let Some(query) = input.query.as_deref().filter(|query| !query.trim().is_empty()) {
+            calendar.retain(|item| render::match_score(query, item) > 0);
+        }
         let data = json!({
             "date": date.to_string(),
             "timezone": timezone.unwrap_or("machine-local"),
@@ -868,19 +874,44 @@ impl App {
         let session = self.session()?;
         let courses = session.active_courses(100).await?;
         let scope = self.resolve_course_scope(&input.within, &courses).await?;
-        let planner = async { if input.include_calendar { Some(session.planner_collection_window(scope.as_deref(), Some(from), Some(to), 200).await) } else { None } };
+        // The planner is always read: its per-item flags are the only cheap source of instructor feedback.
+        let planner = async { Some(session.planner_collection_window(scope.as_deref(), Some(from), Some(to), 200).await) };
         let (source, planner) = tokio::join!(session.assignment_sources_for_courses(&courses, scope.as_deref(), 100), planner);
         let source = source?;
         let mut warnings = source.warnings;
         let assignments = source.items;
         let in_range = |item: &Value| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date >= from && date <= to);
         let mut due = assignments.iter().filter(|item| in_range(item)).cloned().collect::<Vec<_>>();
+        if input.unfinished_only {
+            due.retain(|item| !is_finished_work(item));
+        }
         let mut missing = assignments.iter().filter(|item| item.get("missing").and_then(Value::as_bool) == Some(true)).cloned().collect::<Vec<_>>();
         let today = canvas::profile_today(timezone);
         let mut overdue = assignments.iter().filter(|item| item.get("missing").and_then(Value::as_bool) == Some(true) && item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date < today)).cloned().collect::<Vec<_>>();
-        let mut feedback = assignments.iter().filter(|item| has_feedback(item) && in_range(item)).cloned().collect::<Vec<_>>();
-        let totals = json!({"due": due.len(), "missing": missing.len(), "overdue": overdue.len(), "feedback": feedback.len()});
-        for (label, values) in [("due", &mut due), ("missing", &mut missing), ("overdue", &mut overdue), ("feedback", &mut feedback)] {
+        // Feedback means instructor comments. Only the planner's per-item flag shows them, and it covers items
+        // due in the requested range (scopes.feedback says so). A score alone is listed under graded instead.
+        let planner_feedback_ids: Option<std::collections::BTreeSet<String>> = match &planner {
+            Some(Ok(found)) => Some(found.items.iter().filter(|item| item.get("has_feedback").and_then(Value::as_bool) == Some(true)).filter_map(|item| item.get("plannable_id").and_then(id_text)).collect()),
+            _ => None,
+        };
+        if planner_feedback_ids.is_none() {
+            warnings.push("feedback: the planner could not be read, so instructor comments were not checked".to_string());
+        }
+        let mut feedback = match &planner_feedback_ids {
+            Some(ids) => assignments
+                .iter()
+                .filter(|item| in_range(item) && item.get("id").and_then(id_text).is_some_and(|id| ids.contains(&id)))
+                .cloned()
+                .map(|mut item| {
+                    item["has_feedback"] = Value::Bool(true);
+                    item
+                })
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
+        let mut graded = assignments.iter().filter(|item| in_range(item) && item.get("score").is_some_and(|value| !value.is_null())).cloned().collect::<Vec<_>>();
+        let totals = json!({"due": due.len(), "missing": missing.len(), "overdue": overdue.len(), "feedback": feedback.len(), "graded": graded.len()});
+        for (label, values) in [("due", &mut due), ("missing", &mut missing), ("overdue", &mut overdue), ("feedback", &mut feedback), ("graded", &mut graded)] {
             sort_work_items(values);
             if let Some(warning) = truncation_warning(&format!("{label} items"), values.len(), limit) {
                 warnings.push(warning);
@@ -888,7 +919,7 @@ impl App {
             values.truncate(limit);
         }
         let mut calendar = Vec::new();
-        if let Some(planner) = planner {
+        if let (true, Some(planner)) = (input.include_calendar, planner) {
             match planner {
                 Ok(found) => {
                     if found.capped {
@@ -912,6 +943,7 @@ impl App {
                 "missing": missing,
                 "overdue": overdue,
                 "feedback": feedback,
+                "graded": graded,
                 "calendar": calendar
             },
             "scopes": {
@@ -924,6 +956,7 @@ impl App {
                 "missing": missing.len(),
                 "overdue": overdue.len(),
                 "feedback": feedback.len(),
+                "graded": graded.len(),
                 "calendar": calendar.len()
             },
             "totals": totals
@@ -1302,8 +1335,13 @@ fn same_work_item(item: &Value, assignments: &[Value]) -> bool {
     let course = item.get("course").and_then(Value::as_str).unwrap_or("");
     assignments.iter().any(|assignment| assignment.get("title").and_then(Value::as_str) == Some(title) && assignment.get("course").and_then(Value::as_str) == Some(course))
 }
-fn has_feedback(item: &Value) -> bool {
-    item.get("score").is_some_and(|value| !value.is_null()) || item.get("feedback").is_some_and(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
+/// Submitted, graded, pending review, or excused work: nothing left for the student to do.
+fn is_finished_work(item: &Value) -> bool {
+    matches!(item.get("status").and_then(Value::as_str), Some("submitted" | "graded" | "pending_review" | "complete")) || item.get("excused").and_then(Value::as_bool) == Some(true)
+}
+/// Canvas ids arrive as strings or numbers; compare them as text.
+fn id_text(value: &Value) -> Option<String> {
+    value.as_str().map(ToOwned::to_owned).or_else(|| value.as_i64().map(|id| id.to_string())).or_else(|| value.as_u64().map(|id| id.to_string()))
 }
 fn sort_work_items(values: &mut [Value]) {
     values.sort_by(|left, right| left.get("due").and_then(Value::as_str).unwrap_or("").cmp(right.get("due").and_then(Value::as_str).unwrap_or("")).then_with(|| left.get("title").and_then(Value::as_str).unwrap_or("").cmp(right.get("title").and_then(Value::as_str).unwrap_or(""))));
@@ -1916,8 +1954,8 @@ pub async fn run() -> Result<(), AppError> {
         Command::Search(args) => (app.search(SearchInput { q: args.query, within: args.within, kinds: args.kinds, states: args.states, from: args.from, to: args.to, limit: args.limit }).await?, args.format),
         Command::Read(args) => (app.read(ReadInput { targets: args.targets, within: args.within, view: args.view.map(Into::into), select: args.select, depth: args.depth, limit: args.limit }).await?, args.format),
         Command::Save(args) => (app.save(SaveInput { targets: args.targets, to: args.to, mode: args.mode.map(Into::into), view: Some(View::Context), depth: None, conflict: args.conflict.map(Into::into) }).await?, args.format),
-        Command::Agenda(args) => (app.agenda(AgendaInput { date: args.date, within: args.within, include_completed: args.include_completed, include_calendar: args.calendar, limit: args.limit }).await?, args.format),
-        Command::Review(args) => (app.review(ReviewInput { from: args.from, to: args.to, within: args.within, include_calendar: args.calendar, limit: args.limit }).await?, args.format),
+        Command::Agenda(args) => (app.agenda(AgendaInput { query: None, date: args.date, within: args.within, include_completed: args.include_completed, include_calendar: args.calendar, limit: args.limit }).await?, args.format),
+        Command::Review(args) => (app.review(ReviewInput { unfinished_only: false, from: args.from, to: args.to, within: args.within, include_calendar: args.calendar, limit: args.limit }).await?, args.format),
         Command::Context(args) => (app.assignment_context(AssignmentContextInput { target: args.target, within: args.within, depth: args.depth }).await?, args.format),
         Command::Resources(args) => (app.resources(ResourcesInput { query: args.query, within: args.within, limit: args.limit, save_to: args.to, conflict: args.conflict.map(Into::into) }).await?, args.format),
         Command::Plan(args) => {
@@ -2263,6 +2301,15 @@ mod tests {
         let action = ActionInput { op: "submit".into(), target: "assignment:2".into(), text: Some("response".into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() };
         let postcondition = verify_postcondition(&action, &json!({"id":"receipt"}), &json!({"submission":{"id":"50","attempt":1,"workflow_state":"submitted"}}));
         assert!(postcondition.verified);
+    }
+    #[test]
+    fn unfinished_excludes_submitted_graded_pending_and_excused_work() {
+        for status in ["submitted", "graded", "pending_review", "complete"] {
+            assert!(is_finished_work(&json!({"status": status})), "{status} is finished");
+        }
+        assert!(is_finished_work(&json!({"status": "unsubmitted", "excused": true})), "excused is finished");
+        assert!(!is_finished_work(&json!({"status": "unsubmitted", "missing": true})), "missing work is still unfinished");
+        assert!(!is_finished_work(&json!({"status": "unknown"})), "unknown evidence is not treated as finished");
     }
     #[test]
     fn profile_hides_ended_courses_and_shows_codes_and_teachers() {

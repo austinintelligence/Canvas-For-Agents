@@ -677,6 +677,11 @@ pub(crate) fn scrub_string(value: &str) -> String {
         return "[bearer credential removed]".to_string();
     }
     if !value.contains(char::is_whitespace) && (value.starts_with('/') || lower.contains("://")) {
+        if let Some((start, end)) = embedded_url_span(&value)
+            && let Some(marker) = scrub_url_token(&value[start..end])
+        {
+            return format!("{}{}{}", &value[..start], marker, &value[end..]);
+        }
         return scrub_url_token(&value).unwrap_or(value);
     }
     let mut output = String::with_capacity(value.len());
@@ -684,6 +689,17 @@ pub(crate) fn scrub_string(value: &str) -> String {
     for piece in value.split_inclusive(char::is_whitespace) {
         let word = piece.trim_end_matches(char::is_whitespace);
         let spacing = &piece[word.len()..];
+        // A URL can sit inside markup such as `[label](https://...)`; redact the URL, keep its surroundings.
+        if let Some((start, end)) = embedded_url_span(word)
+            && let Some(marker) = scrub_url_token(&word[start..end])
+        {
+            output.push_str(&word[..start]);
+            output.push_str(&marker);
+            output.push_str(&word[end..]);
+            output.push_str(spacing);
+            previous_word = word.to_string();
+            continue;
+        }
         let core = word.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | '[' | ']' | ',' | ';' | '!' | '.' | '?')).trim_end_matches(':');
         let core_lower = core.to_ascii_lowercase();
         let replacement = if core_lower.contains("/feeds/calendars/") {
@@ -736,6 +752,13 @@ fn has_credential_param(lower: &str) -> bool {
 /// Canvas personal access tokens look like `<digits>~<long alphanumeric>`.
 pub(crate) fn looks_like_canvas_token(value: &str) -> bool {
     value.split_once('~').is_some_and(|(prefix, secret)| !prefix.is_empty() && prefix.len() <= 10 && prefix.bytes().all(|b| b.is_ascii_digit()) && secret.len() >= 30 && secret.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+/// Byte span of the first http(s) URL inside a word, ending at the first closing delimiter.
+fn embedded_url_span(word: &str) -> Option<(usize, usize)> {
+    let lower = word.to_ascii_lowercase();
+    let start = ["https://", "http://"].iter().filter_map(|scheme| lower.find(scheme)).min()?;
+    let end = word[start..].find([')', ']', '>', '"', '\'', ',', ';']).map_or(word.len(), |offset| start + offset);
+    Some((start, end))
 }
 /// `Some(marker)` when a URL or path carries credentials; ordinary fragments like `#heading=h.1` are kept.
 fn scrub_url_token(token: &str) -> Option<String> {
@@ -878,6 +901,12 @@ mod tests {
         assert_eq!(plain_text(html), "Read chapter 3.\n\n- Answer x2\n- Cite one source\n\nDue Friday\nat noon");
         let rich = normalize_value(serde_json::json!({"description": "<p>See <a href=\"https://x.test/f?verifier=s\">https://x.test/f?verifier=s</a></p>"}));
         assert!(!rich.to_string().contains("verifier=s"), "rich-text fields are scrubbed after HTML conversion: {rich}");
+    }
+    #[test]
+    fn signed_urls_are_removed_even_inside_markup() {
+        assert_eq!(scrub_string("[link](https://files.test/a?verifier=s123)"), "[link]([signed URL removed])");
+        assert_eq!(scrub_string("<a href=\"https://files.test/a?verifier=s123\">doc</a>"), "<a href=\"[signed URL removed]\">doc</a>");
+        assert_eq!(scrub_string("See (https://docs.google.com/document/d/x#heading=h.1) for details"), "See (https://docs.google.com/document/d/x#heading=h.1) for details", "ordinary links are unchanged");
     }
     #[test]
     fn file_names_and_reference_segments_are_portable_and_safe() {

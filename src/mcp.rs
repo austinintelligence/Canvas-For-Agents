@@ -79,7 +79,9 @@ pub(crate) async fn call_school(app: App, mut input: SchoolInput) -> Result<crat
         "status" => {
             let mode = input.mode.as_deref().unwrap_or("today").trim().to_ascii_lowercase();
             match mode.as_str() {
-                "today" => app.agenda(AgendaInput { date: input.from, within: course, include_completed: false, include_calendar: true, limit: input.limit }).await,
+                // A range or a search term is served by the review and the filtered agenda; plain today stays a day view.
+                "today" if input.to.is_some() && input.to != input.from => app.review(ReviewInput { from: input.from, to: input.to, within: course, include_calendar: true, limit: input.limit, unfinished_only: false }).await,
+                "today" => app.agenda(AgendaInput { date: input.from, within: course, include_completed: false, include_calendar: true, limit: input.limit, query: nonempty(query) }).await,
                 "new" => {
                     let from = input.from.or_else(|| Some(app.profile_date_days_ago(7)));
                     app.search(SearchInput { q: nonempty(query), within: course, kinds: vec!["activity".to_string()], states: vec!["new".to_string()], from, to: input.to, limit: input.limit }).await
@@ -87,7 +89,8 @@ pub(crate) async fn call_school(app: App, mut input: SchoolInput) -> Result<crat
                 // Assignment-only states: skip fetching pages, files, discussions, and modules for every course.
                 "grades" => app.search(SearchInput { q: nonempty(query), within: course, kinds: vec!["assignment".to_string()], states: vec!["graded".to_string(), "feedback".to_string()], from: input.from, to: input.to, limit: input.limit }).await,
                 "missing" | "overdue" => app.search(SearchInput { q: nonempty(query), within: course, kinds: vec!["assignment".to_string()], states: vec![mode], from: input.from, to: input.to, limit: input.limit }).await,
-                "week" | "unfinished" => app.review(ReviewInput { from: input.from, to: input.to, within: course, include_calendar: true, limit: input.limit }).await,
+                "week" => app.review(ReviewInput { from: input.from, to: input.to, within: course, include_calendar: true, limit: input.limit, unfinished_only: false }).await,
+                "unfinished" => app.review(ReviewInput { from: input.from, to: input.to, within: course, include_calendar: true, limit: input.limit, unfinished_only: true }).await,
                 _ => Err(AppError::InvalidInput("status mode must be today, new, grades, missing, overdue, week, or unfinished".to_string())),
             }
         }

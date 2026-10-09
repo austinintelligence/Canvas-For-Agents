@@ -156,6 +156,9 @@ pub struct AgendaInput {
     pub include_calendar: bool,
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Keep only items whose title, course, or summary matches these terms.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ReviewInput {
@@ -169,6 +172,9 @@ pub struct ReviewInput {
     pub include_calendar: bool,
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Drop work that is already submitted, graded, or excused (the `unfinished` status mode).
+    #[serde(default)]
+    pub unfinished_only: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AssignmentContextInput {
