@@ -271,7 +271,7 @@ impl App {
             hits.iter()
                 .map(|hit| {
                     json!({
-                        "reference":format!("{}:{}", hit.kind, hit.id),
+                        "reference":hit.reference,
                         "id":hit.id,
                         "kind":hit.kind,
                         "title":hit.title,
@@ -304,7 +304,8 @@ impl App {
         let courses = session.active_courses(100).await?;
         let scope = self.resolve_course_scope(&within, &courses).await?;
         let limit = requested_limit.unwrap_or(30).clamp(1, 100) as usize;
-        let sources = session.search_sources(&courses, scope.as_deref(), &[], canvas::RETRIEVAL_BUDGET).await?;
+        let (sources, activity_result, todo_result) = tokio::join!(session.search_sources(&courses, scope.as_deref(), &[], canvas::RETRIEVAL_BUDGET), session.activity_collection(canvas::RETRIEVAL_BUDGET), session.todo_collection(canvas::RETRIEVAL_BUDGET));
+        let sources = sources?;
         let mut warnings = sources.warnings;
         warnings.extend(refresh_warning);
         if courses.len() >= 100 {
@@ -314,36 +315,25 @@ impl App {
             warnings.push("scope: a course-scoped refresh does not replace the tenant-wide semantic baseline".to_string());
         }
         let (diff, fingerprint, baseline_advanced) = self.update_academic_runtime(&courses, &sources.items, &warnings, observed_at, refresh_sequence).await?;
-        let mut changes = diff
-            .as_ref()
-            .map(|diff| {
-                diff.changes
-                    .iter()
-                    .map(|change| {
-                        json!({
-                            "entity":change.entity,
-                            "id":change.id,
-                            "change":format!("{:?}", change.kind).to_ascii_lowercase(),
-                            "reference":format!("{}:{}", change.entity, change.id)
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let live = describe_live_items(&courses, &sources.items);
+        let mut changes = diff.as_ref().map(|diff| diff.changes.iter().map(|change| describe_change(&change.entity, &change.id, &format!("{:?}", change.kind).to_ascii_lowercase(), &live)).collect::<Vec<_>>()).unwrap_or_default();
         let query = query.unwrap_or_default();
         if !query.trim().is_empty() {
             changes.retain(|change| render::match_score(&query, change) > 0);
         }
+        if let Some(warning) = truncation_warning("semantic changes", changes.len(), limit) {
+            warnings.push(warning);
+        }
         changes.truncate(limit);
         let mut activity = Vec::new();
-        match session.activity_collection(canvas::RETRIEVAL_BUDGET).await {
+        match activity_result {
             Ok(values) => activity.extend(values),
             Err(error) if is_optional_read_error(&error) => {
                 warnings.push(format!("activity: could not be read ({error})"));
             }
             Err(error) => return Err(error),
         }
-        match session.todo_collection(canvas::RETRIEVAL_BUDGET).await {
+        match todo_result {
             Ok(values) => activity.extend(values),
             Err(error) if is_optional_read_error(&error) => {
                 warnings.push(format!("todo: could not be read ({error})"));
@@ -352,6 +342,10 @@ impl App {
         }
         let timezone = self.inner.profile.as_ref().and_then(|profile| profile.timezone.as_deref());
         activity.retain(|item| date_matches(item, &from, &to, timezone) && (query.trim().is_empty() || render::match_score(&query, item) > 0));
+        activity.sort_by_key(|item| std::cmp::Reverse(item_time(item)));
+        if let Some(warning) = truncation_warning("activity items", activity.len(), limit) {
+            warnings.push(warning);
+        }
         activity.truncate(limit);
         if diff.is_none() {
             warnings.push("Academic change baseline was created now; semantic changes begin with the next refresh. Live Canvas activity is included for this first check.".to_string());
@@ -378,11 +372,6 @@ impl App {
             return Ok(result);
         }
         let session = self.session()?;
-        let observed_at = Utc::now();
-        let (refresh_sequence, refresh_warning) = match self.inner.academic.begin_refresh().await {
-            Ok(sequence) => (sequence, None),
-            Err(error) => (None, Some(format!("academic baseline: could not allocate a refresh sequence ({error})"))),
-        };
         let limit = input.limit.unwrap_or(20).clamp(1, 100) as usize;
         let states = input.states.iter().map(|value| value.to_ascii_lowercase()).collect::<Vec<_>>();
         validate_search_filters(&input.kinds, &states)?;
@@ -394,15 +383,14 @@ impl App {
         let sources = session.search_sources(&courses, scope.as_deref(), &kinds, limit).await?;
         let mut candidates = sources.items;
         let mut retrieval_warnings = sources.warnings;
-        retrieval_warnings.extend(refresh_warning);
         if courses.len() >= 100 {
             retrieval_warnings.push("courses: retrieval reached the 100-course safety cap and may be incomplete".to_string());
         }
-        if scope.is_none() && kinds.is_empty() {
-            let _ = self.update_academic_runtime(&courses, &candidates, &retrieval_warnings, observed_at, refresh_sequence).await;
-        }
-        if states.iter().any(|state| matches!(state.as_str(), "new" | "activity" | "recent")) {
-            match session.activity_collection(canvas::RETRIEVAL_BUDGET).await {
+        // Only `changes` advances the semantic baseline; a search that did so would mark changes as seen unshown.
+        let recency = states.iter().any(|state| matches!(state.as_str(), "new" | "activity" | "recent"));
+        if recency {
+            let (activity, todo) = tokio::join!(session.activity_collection(canvas::RETRIEVAL_BUDGET), session.todo_collection(canvas::RETRIEVAL_BUDGET));
+            match activity {
                 Ok(values) => candidates.extend(values.into_iter().map(|value| {
                     json!({
                         "kind":"activity", "reference":value.get("url").or_else(|| value.get("id")).cloned().unwrap_or(Value::Null),
@@ -413,7 +401,7 @@ impl App {
                 Err(error) if is_optional_read_error(&error) => retrieval_warnings.push(format!("activity: could not be read ({error})")),
                 Err(error) => return Err(error),
             }
-            match session.todo_collection(canvas::RETRIEVAL_BUDGET).await {
+            match todo {
                 Ok(values) => candidates.extend(values.into_iter().map(|value| {
                     json!({
                         "kind":"activity", "source_kind":"todo", "reference":value.get("url").or_else(|| value.get("id")).cloned().unwrap_or(Value::Null),
@@ -453,8 +441,13 @@ impl App {
         ranked.sort_by(|left, right| {
             let left_title = left.1.get("title").and_then(Value::as_str).unwrap_or("");
             let right_title = right.1.get("title").and_then(Value::as_str).unwrap_or("");
-            right.0.cmp(&left.0).then_with(|| left_title.cmp(right_title)).then_with(|| left.1.get("reference").and_then(Value::as_str).unwrap_or("").cmp(right.1.get("reference").and_then(Value::as_str).unwrap_or("")))
+            // Best match first; then newest first for activity, soonest due first otherwise.
+            let by_time = if recency { item_time(&right.1).cmp(&item_time(&left.1)) } else { due_order(&left.1, &right.1) };
+            right.0.cmp(&left.0).then(by_time).then_with(|| left_title.cmp(right_title)).then_with(|| left.1.get("reference").and_then(Value::as_str).unwrap_or("").cmp(right.1.get("reference").and_then(Value::as_str).unwrap_or("")))
         });
+        if let Some(warning) = truncation_warning("matches", ranked.len(), limit) {
+            retrieval_warnings.push(warning);
+        }
         ranked.truncate(limit);
         let data = Value::Array(ranked.iter().map(|(_, item)| item.clone()).collect());
         let heading_state = (states.len() == 1).then(|| states[0].as_str());
@@ -781,7 +774,9 @@ impl App {
         let session = self.session()?;
         let courses = session.active_courses(100).await?;
         let scope = self.resolve_course_scope(&input.within, &courses).await?;
-        let source = session.assignment_sources_for_courses(&courses, scope.as_deref(), 100).await?;
+        let planner = async { if input.include_calendar { Some(session.planner_collection_window(scope.as_deref(), Some(date), Some(date), 200).await) } else { None } };
+        let (source, planner) = tokio::join!(session.assignment_sources_for_courses(&courses, scope.as_deref(), 100), planner);
+        let source = source?;
         let mut warnings = source.warnings;
         let mut assignments = source.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)) == Some(date)).collect::<Vec<_>>();
         let mut completed_hidden = 0_usize;
@@ -794,10 +789,14 @@ impl App {
                 !completed
             });
         }
+        let total_assignments = assignments.len();
+        if let Some(warning) = truncation_warning("assignments due that day", total_assignments, limit) {
+            warnings.push(warning);
+        }
         assignments.truncate(limit);
         let mut calendar = Vec::new();
-        if input.include_calendar {
-            match session.planner_collection_window(scope.as_deref(), Some(date), Some(date), 200).await {
+        if let Some(planner) = planner {
+            match planner {
                 Ok(values) => {
                     if values.len() >= canvas::RETRIEVAL_BUDGET {
                         warnings.push("planner: retrieval reached the 5,000-item safety budget; narrow the date or course scope".to_string());
@@ -818,6 +817,7 @@ impl App {
             "calendar": calendar,
             "counts": {
                 "assignments": assignments.len(),
+                "assignments_total": total_assignments,
                 "calendar": calendar.len(),
                 "completed_hidden": completed_hidden
             }
@@ -832,7 +832,9 @@ impl App {
         let session = self.session()?;
         let courses = session.active_courses(100).await?;
         let scope = self.resolve_course_scope(&input.within, &courses).await?;
-        let source = session.assignment_sources_for_courses(&courses, scope.as_deref(), 100).await?;
+        let planner = async { if input.include_calendar { Some(session.planner_collection_window(scope.as_deref(), Some(from), Some(to), 200).await) } else { None } };
+        let (source, planner) = tokio::join!(session.assignment_sources_for_courses(&courses, scope.as_deref(), 100), planner);
+        let source = source?;
         let mut warnings = source.warnings;
         let assignments = source.items;
         let in_range = |item: &Value| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date >= from && date <= to);
@@ -841,13 +843,17 @@ impl App {
         let today = canvas::profile_today(timezone);
         let mut overdue = assignments.iter().filter(|item| item.get("missing").and_then(Value::as_bool) == Some(true) && item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date < today)).cloned().collect::<Vec<_>>();
         let mut feedback = assignments.iter().filter(|item| has_feedback(item) && in_range(item)).cloned().collect::<Vec<_>>();
-        for values in [&mut due, &mut missing, &mut overdue, &mut feedback] {
+        let totals = json!({"due": due.len(), "missing": missing.len(), "overdue": overdue.len(), "feedback": feedback.len()});
+        for (label, values) in [("due", &mut due), ("missing", &mut missing), ("overdue", &mut overdue), ("feedback", &mut feedback)] {
             sort_work_items(values);
+            if let Some(warning) = truncation_warning(&format!("{label} items"), values.len(), limit) {
+                warnings.push(warning);
+            }
             values.truncate(limit);
         }
         let mut calendar = Vec::new();
-        if input.include_calendar {
-            match session.planner_collection_window(scope.as_deref(), Some(from), Some(to), 200).await {
+        if let Some(planner) = planner {
+            match planner {
                 Ok(values) => {
                     if values.len() >= canvas::RETRIEVAL_BUDGET {
                         warnings.push("planner: retrieval reached the 5,000-item safety budget; narrow the date or course scope".to_string());
@@ -883,7 +889,8 @@ impl App {
                 "overdue": overdue.len(),
                 "feedback": feedback.len(),
                 "calendar": calendar.len()
-            }
+            },
+            "totals": totals
         });
         let text = append_warnings(render::review_results(from, to, &data), &warnings);
         Ok(OperationResult { text, data, artifacts: Vec::new(), warnings, next_action: None })
@@ -1137,6 +1144,55 @@ fn course_choices(courses: &[Value], only: Option<&std::collections::BTreeSet<St
         count if count > MAX_CHOICES => format!("{}, and {} more", choices[..MAX_CHOICES].join(", "), count - MAX_CHOICES),
         _ => choices.join(", "),
     }
+}
+/// An explicit warning (code `truncated`) whenever a limit hides results, with the true total.
+fn truncation_warning(what: &str, total: usize, limit: usize) -> Option<String> {
+    (total > limit).then(|| format!("Results truncated: showing {limit} of {total} {what}. Raise limit (maximum 100) or narrow with course=, a query, or dates."))
+}
+/// Most recent timestamp on an item, for newest-first ordering (Canvas uses sortable ISO-8601 UTC).
+fn item_time(item: &Value) -> String {
+    ["updated_at", "created_at", "posted_at", "due"].iter().find_map(|key| item.get(*key).and_then(Value::as_str)).unwrap_or("").to_string()
+}
+/// Soonest due first; undated items last.
+fn due_order(left: &Value, right: &Value) -> std::cmp::Ordering {
+    let due = |item: &Value| item.get("due").or_else(|| item.get("due_at")).and_then(Value::as_str).map(ToOwned::to_owned);
+    match (due(left), due(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+/// `(kind, id) -> (title, course name, canonical reference)` for everything seen in this refresh.
+fn describe_live_items(courses: &[Value], items: &[Value]) -> BTreeMap<(String, String), (String, Option<String>, String)> {
+    let course_names = courses.iter().filter_map(|course| Some((course.get("id")?.as_str()?.to_string(), course.get("name").and_then(Value::as_str).unwrap_or("").to_string()))).collect::<BTreeMap<_, _>>();
+    let mut live = courses.iter().filter_map(|course| Some((("course".to_string(), course.get("id")?.as_str()?.to_string()), (course.get("name").and_then(Value::as_str).unwrap_or("Course").to_string(), None, format!("course:{}", course.get("id")?.as_str()?))))).collect::<BTreeMap<_, _>>();
+    for item in items {
+        let (Some(kind), Some(id)) = (item.get("kind").and_then(Value::as_str), item.get("id").and_then(|id| id.as_str().map(ToOwned::to_owned).or_else(|| id.as_i64().map(|id| id.to_string())))) else { continue };
+        let title = item.get("title").or_else(|| item.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
+        let course = item.get("course").and_then(Value::as_str).map(ToOwned::to_owned).or_else(|| item.get("course_id").and_then(Value::as_str).and_then(|id| course_names.get(id).cloned()));
+        let reference = item.get("reference").and_then(Value::as_str).map_or_else(|| format!("{kind}:{id}"), ToOwned::to_owned);
+        live.insert((kind.to_string(), id), (title, course, reference));
+    }
+    live
+}
+/// A semantic change an agent can read and act on: what it is, where, and how to open it.
+/// Grades and feedback are keyed `assignment:<id>:...` in the snapshot, so they point at their assignment.
+fn describe_change(entity: &str, id: &str, change: &str, live: &BTreeMap<(String, String), (String, Option<String>, String)>) -> Value {
+    let (lookup_kind, lookup_id) = match id.strip_prefix("assignment:").and_then(|rest| rest.split(':').next()) {
+        Some(assignment) if matches!(entity, "grade" | "feedback") => ("assignment", assignment),
+        _ => (entity, id),
+    };
+    let found = live.get(&(lookup_kind.to_string(), lookup_id.to_string()));
+    let title = found.map(|(title, _, _)| title.as_str()).filter(|title| !title.is_empty());
+    json!({
+        "entity": entity,
+        "id": id,
+        "change": change,
+        "title": title.map(|title| match entity { "grade" => format!("Grade: {title}"), "feedback" => format!("Feedback: {title}"), _ => title.to_string() }),
+        "course": found.and_then(|(_, course, _)| course.clone()),
+        "reference": found.map_or_else(|| format!("{lookup_kind}:{lookup_id}"), |(_, _, reference)| reference.clone()),
+    })
 }
 fn durable_context_enabled(profile: &ActiveProfile) -> bool {
     profile.name != "hosted"
@@ -2117,6 +2173,19 @@ mod tests {
         let action = ActionInput { op: "submit".into(), target: "assignment:2".into(), text: Some("response".into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() };
         let postcondition = verify_postcondition(&action, &json!({"id":"receipt"}), &json!({"submission":{"id":"50","attempt":1,"workflow_state":"submitted"}}));
         assert!(postcondition.verified);
+    }
+    #[test]
+    fn semantic_changes_carry_titles_and_resolvable_references() {
+        let courses = [json!({"id":"1","name":"Biology"})];
+        let items = [json!({"kind":"assignment","id":"34","title":"Lab report","course_id":"1","reference":"course:1/assignment:34"})];
+        let live = describe_live_items(&courses, &items);
+        let grade = describe_change("grade", "assignment:34:grade", "modified", &live);
+        assert_eq!((grade["title"].as_str(), grade["course"].as_str(), grade["reference"].as_str()), (Some("Grade: Lab report"), Some("Biology"), Some("course:1/assignment:34")));
+        assert!(render::match_score("lab", &grade) > 0, "queries can now match changes by title");
+        let removed = describe_change("page", "old", "removed", &live);
+        assert_eq!(removed["reference"], "page:old");
+        assert!(truncation_warning("matches", 45, 20).is_some_and(|warning| warning.contains("20 of 45")));
+        assert!(truncation_warning("matches", 20, 20).is_none());
     }
     #[test]
     fn update_verification_tolerates_canvas_normalization() {

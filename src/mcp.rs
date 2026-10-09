@@ -65,8 +65,9 @@ pub(crate) async fn call_school(app: App, mut input: SchoolInput) -> Result<crat
                     let from = input.from.or_else(|| Some(app.profile_date_days_ago(7)));
                     app.search(SearchInput { q: nonempty(query), within: course, kinds: vec!["activity".to_string()], states: vec!["new".to_string()], from, to: input.to, limit: input.limit }).await
                 }
-                "grades" => app.search(SearchInput { q: nonempty(query), within: course, kinds: Vec::new(), states: vec!["graded".to_string(), "feedback".to_string()], from: input.from, to: input.to, limit: input.limit }).await,
-                "missing" | "overdue" => app.search(SearchInput { q: nonempty(query), within: course, kinds: Vec::new(), states: vec![mode], from: input.from, to: input.to, limit: input.limit }).await,
+                // Assignment-only states: skip fetching pages, files, discussions, and modules for every course.
+                "grades" => app.search(SearchInput { q: nonempty(query), within: course, kinds: vec!["assignment".to_string()], states: vec!["graded".to_string(), "feedback".to_string()], from: input.from, to: input.to, limit: input.limit }).await,
+                "missing" | "overdue" => app.search(SearchInput { q: nonempty(query), within: course, kinds: vec!["assignment".to_string()], states: vec![mode], from: input.from, to: input.to, limit: input.limit }).await,
                 "week" | "unfinished" => app.review(ReviewInput { from: input.from, to: input.to, within: course, include_calendar: true, limit: input.limit }).await,
                 _ => Err(AppError::InvalidInput("status mode must be today, new, grades, missing, overdue, week, or unfinished".to_string())),
             }

@@ -195,12 +195,53 @@ pub fn match_score(query: &str, value: &Value) -> usize {
     let words = query.split_whitespace().collect::<Vec<_>>();
     let hits = words.iter().filter(|word| title.contains(**word) || course.contains(**word) || summary.contains(**word)).count();
     if hits == words.len() {
-        25
-    } else if hits > 0 {
+        return 25;
+    }
+    // Typo tolerance: every query word is an exact or near match for some word in the item.
+    let item_words = [title.as_str(), course.as_str(), summary.as_str()].into_iter().flat_map(|text| text.split(|c: char| !c.is_alphanumeric())).filter(|word| !word.is_empty()).collect::<Vec<_>>();
+    let fuzzy_hits = words.iter().filter(|word| item_words.iter().any(|candidate| is_typo_of(candidate, word))).count();
+    if fuzzy_hits == words.len() {
+        15
+    } else if hits > 0 || fuzzy_hits > 0 {
         10
     } else {
         0
     }
+}
+/// True when `candidate` equals `term` or is within a length-scaled number of edits
+/// (0 for three characters or fewer, 1 for four or five, 2 for longer words).
+pub(crate) fn is_typo_of(candidate: &str, term: &str) -> bool {
+    let term_chars = term.chars().count();
+    let allowed = match term_chars {
+        0..=3 => 0,
+        4..=5 => 1,
+        _ => 2,
+    };
+    if candidate.chars().count().abs_diff(term_chars) > allowed {
+        return false;
+    }
+    candidate == term || (allowed > 0 && typo_distance(&candidate.to_lowercase(), &term.to_lowercase()) <= allowed)
+}
+/// Optimal-string-alignment distance: Levenshtein plus adjacent transpositions ("interveiw" -> 1).
+pub(crate) fn typo_distance(left: &str, right: &str) -> usize {
+    let (a, b) = (left.chars().collect::<Vec<_>>(), right.chars().collect::<Vec<_>>());
+    let width = b.len() + 1;
+    let mut rows = vec![0_usize; (a.len() + 1) * width];
+    for (j, cell) in rows.iter_mut().take(width).enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        rows[i * width] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (rows[(i - 1) * width + j] + 1).min(rows[i * width + j - 1] + 1).min(rows[(i - 1) * width + j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[(i - 2) * width + j - 2] + 1);
+            }
+            rows[i * width + j] = best;
+        }
+    }
+    rows[a.len() * width + b.len()]
 }
 pub fn search_results(query: &str, state: Option<&str>, ranked: &[(usize, Value)]) -> String {
     let heading = if let Some(state) = state {
@@ -831,6 +872,15 @@ mod tests {
         let long = format!("{}.pdf", "a".repeat(400));
         assert!(safe_filename(&long).ends_with(".pdf") && safe_filename(&long).chars().count() == 160);
         assert!(parse_reference("course:../assignment:..").is_none());
+    }
+    #[test]
+    fn typo_tolerant_matching_handles_transpositions_without_matching_everything() {
+        assert_eq!(typo_distance("interveiw", "interview"), 1);
+        assert!(is_typo_of("interview", "interveiw") && is_typo_of("project", "projct"));
+        assert!(!is_typo_of("hw", "hx") && !is_typo_of("lab", "lap"), "short words must match exactly");
+        let item = serde_json::json!({"title":"Career Interview Project","course":"English 10"});
+        assert!(match_score("interveiw projct", &item) > 0);
+        assert_eq!(match_score("chemistry quiz", &item), 0);
     }
     #[test]
     fn plain_relative_credential_query_is_removed() {

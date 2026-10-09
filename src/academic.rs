@@ -556,6 +556,7 @@ pub struct IndexHit {
     pub kind: String,
     pub title: String,
     pub score: f32,
+    pub reference: String,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct LexicalIndex {
@@ -567,17 +568,23 @@ struct IndexDocument {
     kind: String,
     title: String,
     text: String,
+    /// Canonical, resolvable reference (e.g. `course:1/assignment:2`); empty in older stored snapshots.
+    #[serde(default)]
+    reference: String,
 }
 impl LexicalIndex {
     pub fn build(snapshot: &AcademicSnapshot) -> Self {
         let mut documents = Vec::new();
-        documents.extend(snapshot.courses.iter().map(|item| IndexDocument { id: item.id.clone(), kind: "course".to_string(), title: item.name.clone(), text: format!("{} {}", item.name, item.code.as_deref().unwrap_or_default()) }));
-        documents.extend(snapshot.assignments.iter().map(|item| IndexDocument { id: item.id.clone(), kind: "assignment".to_string(), title: item.name.clone(), text: format!("{} {}", item.name, item.course_id) }));
-        documents.extend(snapshot.modules.iter().map(|item| IndexDocument { id: item.id.clone(), kind: "module".to_string(), title: item.name.clone(), text: format!("{} {}", item.name, item.course_id) }));
-        documents.extend(snapshot.resources.iter().map(|item| IndexDocument { id: item.id.clone(), kind: item.kind.clone(), title: item.title.clone(), text: format!("{} {} {}", item.title, item.body.as_deref().unwrap_or(""), item.course_id) }));
-        documents.extend(snapshot.announcements.iter().map(|item| IndexDocument { id: item.id.clone(), kind: "announcement".to_string(), title: item.title.clone(), text: format!("{} {}", item.title, item.body.as_deref().unwrap_or("")) }));
-        documents.extend(snapshot.feedback.iter().map(|item| IndexDocument { id: item.id.clone(), kind: "feedback".to_string(), title: format!("Feedback for {}", item.assignment_id), text: format!("{} {}", item.assignment_id, item.text) }));
-        documents.extend(snapshot.grades.iter().map(|item| IndexDocument { id: item.id.clone(), kind: "grade".to_string(), title: item.label.clone(), text: format!("{} {} {}", item.label, item.value, item.course_id) }));
+        let doc = |id: &str, kind: &str, title: String, text: String, reference: String| IndexDocument { id: id.to_string(), kind: kind.to_string(), title, text, reference };
+        let assignment_course = snapshot.assignments.iter().map(|item| (item.id.as_str(), item.course_id.as_str())).collect::<BTreeMap<_, _>>();
+        let assignment_reference = |id: &str| assignment_course.get(id).map_or_else(|| format!("assignment:{id}"), |course| format!("course:{course}/assignment:{id}"));
+        documents.extend(snapshot.courses.iter().map(|item| doc(&item.id, "course", item.name.clone(), format!("{} {}", item.name, item.code.as_deref().unwrap_or_default()), format!("course:{}", item.id))));
+        documents.extend(snapshot.assignments.iter().map(|item| doc(&item.id, "assignment", item.name.clone(), format!("{} {}", item.name, item.course_id), format!("course:{}/assignment:{}", item.course_id, item.id))));
+        documents.extend(snapshot.modules.iter().map(|item| doc(&item.id, "module", item.name.clone(), format!("{} {}", item.name, item.course_id), format!("course:{}/module:{}", item.course_id, item.id))));
+        documents.extend(snapshot.resources.iter().map(|item| doc(&item.id, &item.kind, item.title.clone(), format!("{} {} {}", item.title, item.body.as_deref().unwrap_or(""), item.course_id), format!("course:{}/{}:{}", item.course_id, item.kind, item.id))));
+        documents.extend(snapshot.announcements.iter().map(|item| doc(&item.id, "announcement", item.title.clone(), format!("{} {}", item.title, item.body.as_deref().unwrap_or("")), format!("course:{}/discussion:{}", item.course_id, item.id))));
+        documents.extend(snapshot.feedback.iter().map(|item| doc(&item.id, "feedback", format!("Feedback for {}", item.assignment_id), format!("{} {}", item.assignment_id, item.text), assignment_reference(&item.assignment_id))));
+        documents.extend(snapshot.grades.iter().map(|item| doc(&item.id, "grade", item.label.clone(), format!("{} {} {}", item.label, item.value, item.course_id), item.assignment_id.as_deref().map_or_else(|| format!("course:{}", item.course_id), assignment_reference))));
         documents.sort_by(|a, b| a.id.cmp(&b.id));
         Self { documents }
     }
@@ -604,11 +611,12 @@ impl LexicalIndex {
                         score += 2.0;
                     } else if haystack.contains(term) {
                         score += 1.0;
-                    } else if haystack.split_whitespace().any(|word| edit_distance(word, term) <= 1) {
+                    } else if haystack.split(|c: char| !c.is_alphanumeric()).any(|word| crate::render::is_typo_of(word, term)) {
                         score += 0.35;
                     }
                 }
-                (score > 0.0).then(|| IndexHit { id: doc.id.clone(), kind: doc.kind.clone(), title: doc.title.clone(), score })
+                let reference = if doc.reference.is_empty() { format!("{}:{}", doc.kind, doc.id) } else { doc.reference.clone() };
+                (score > 0.0).then(|| IndexHit { id: doc.id.clone(), kind: doc.kind.clone(), title: doc.title.clone(), score, reference })
             })
             .collect();
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal).then_with(|| a.id.cmp(&b.id)));
@@ -668,20 +676,8 @@ fn parse_time(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value).ok().map(|value| value.with_timezone(&Utc)).or_else(|| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok().and_then(|date| date.and_hms_opt(0, 0, 0)).map(|value| value.and_utc()))
 }
 fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase().split(|character: char| !character.is_alphanumeric()).filter(|term| term.len() >= 2).map(str::to_string).collect()
-}
-fn edit_distance(left: &str, right: &str) -> usize {
-    let mut row: Vec<usize> = (0..=right.chars().count()).collect();
-    for (i, left_char) in left.chars().enumerate() {
-        let mut previous = row[0];
-        row[0] = i + 1;
-        for (j, right_char) in right.chars().enumerate() {
-            let current = row[j + 1];
-            row[j + 1] = if left_char == right_char { previous } else { 1 + previous.min(row[j]).min(current) };
-            previous = current;
-        }
-    }
-    row[right.chars().count()]
+    // Count characters, not bytes, and keep numbers so "Lab 2" and "Lab 3" stay distinct.
+    text.to_lowercase().split(|character: char| !character.is_alphanumeric()).filter(|term| term.chars().count() >= 2 || term.chars().all(|c| c.is_ascii_digit()) && !term.is_empty()).map(str::to_string).collect()
 }
 fn default_true() -> bool {
     true
