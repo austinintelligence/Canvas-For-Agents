@@ -58,11 +58,12 @@ impl AcademicStore {
         Self { memory: RwLock::new(None), swap_lock: Mutex::new(()), valid: AtomicBool::new(false), backend }
     }
     pub(crate) fn hosted(profile: &ActiveProfile) -> Result<Self, String> {
-        let (url, token) = redis_env().ok_or_else(|| "hosted academic snapshots need the Upstash store".to_string())?;
+        // Shared, timeout-bounded Upstash client (validated HTTPS origin) instead of an unbounded per-request client.
+        let (client, url, token) = crate::config::hosted_store()?.ok_or_else(|| "hosted academic snapshots need the Upstash store".to_string())?;
         let raw_key = env::var("CREDENTIAL_ENCRYPTION_KEY").map_err(|_| "CREDENTIAL_ENCRYPTION_KEY is not configured".to_string())?;
         let cipher = cipher_from_hex(&raw_key)?;
         let tenant = tenant_key(profile);
-        Ok(Self { memory: RwLock::new(None), swap_lock: Mutex::new(()), valid: AtomicBool::new(false), backend: Backend::Hosted { client: reqwest::Client::new(), url: url.trim_end_matches('/').to_string(), token, key: format!("canvas:academic:{tenant}"), cipher, aad: format!("canvas.academic-store.v1:{tenant}") } })
+        Ok(Self { memory: RwLock::new(None), swap_lock: Mutex::new(()), valid: AtomicBool::new(false), backend: Backend::Hosted { client, url, token, key: format!("canvas:academic:{tenant}"), cipher, aad: format!("canvas.academic-store.v1:{tenant}") } })
     }
     pub(crate) fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire)
@@ -273,17 +274,6 @@ fn random_hex_key() -> String {
 }
 fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-fn redis_env() -> Option<(String, String)> {
-    for (url, token) in [("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"), ("KV_REST_API_URL", "KV_REST_API_TOKEN")] {
-        if let (Ok(url), Ok(token)) = (env::var(url), env::var(token))
-            && !url.trim().is_empty()
-            && !token.trim().is_empty()
-        {
-            return Some((url, token));
-        }
-    }
-    None
 }
 async fn redis_command(client: &reqwest::Client, url: &str, token: &str, command: Value) -> Result<Value, String> {
     let response = client.post(url).bearer_auth(token).json(&command).send().await.map_err(|_| "academic snapshot store is unavailable".to_string())?;

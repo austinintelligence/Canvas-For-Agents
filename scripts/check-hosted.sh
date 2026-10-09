@@ -25,6 +25,10 @@ case "$authorization" in
   *'"authorization_response_iss_parameter_supported":true'*'"S256"'*) ;;
   *) echo "OAuth authorization metadata is missing issuer identification or PKCE." >&2; exit 1 ;;
 esac
+case "$authorization" in
+  *'"registration_endpoint"'*) ;;
+  *) echo "OAuth authorization metadata does not advertise dynamic client registration." >&2; exit 1 ;;
+esac
 
 # An unauthenticated JSON-RPC POST must be challenged so clients start OAuth discovery.
 headers=$(mktemp)

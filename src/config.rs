@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
@@ -50,8 +51,7 @@ pub(crate) fn hosted_store() -> Result<Option<(reqwest::Client, String, String)>
                 if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() || !matches!(parsed.path(), "" | "/") {
                     return Err(format!("{url_name} must be an HTTPS origin"));
                 }
-                let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(10)).build().map_err(|_| "could not build the hosted state client".to_string())?;
-                return Ok(Some((client, raw.trim_end_matches('/').to_string(), token)));
+                return Ok(Some((hosted_store_client()?, raw.trim_end_matches('/').to_string(), token)));
             }
             (None, None) => {}
             _ => {
@@ -60,6 +60,13 @@ pub(crate) fn hosted_store() -> Result<Option<(reqwest::Client, String, String)>
         }
     }
     Ok(None)
+}
+/// One process-wide Upstash REST client so warm serverless instances reuse pooled TLS
+/// connections instead of building a client (and handshake) per store per request.
+/// Hosted functions run a single Tokio runtime for the process lifetime.
+fn hosted_store_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(10)).pool_idle_timeout(Duration::from_secs(50)).build().map_err(|_| "could not build the hosted state client".to_string())).clone()
 }
 pub(crate) async fn hosted_store_result(mut response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();

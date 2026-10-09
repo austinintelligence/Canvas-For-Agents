@@ -134,7 +134,7 @@ The script links a Vercel project, creates the credential-encryption key (once, 
 | `CANVAS_DEFAULT_BASE_URL` | Pre-fills the Canvas address on the Connect page; set it (even empty) to skip the prompt |
 | `UPSTASH_INTEGRATION_NAME` | Name for the Upstash store (default `canvas-for-agents-state`) |
 
-Add the printed `/mcp` URL to your client as a custom MCP connector with OAuth authentication. The client opens the Connect page, where each student enters their own Canvas address and token. Re-check a deployment at any time with `./scripts/check-hosted.sh https://your-deployment`.
+Add the printed `/mcp` URL to your client as a custom MCP connector with OAuth authentication. Claude (web, Desktop, Code) and ChatGPT identify themselves with a published Client ID Metadata Document; Cursor, VS Code, MCP Inspector, and other SDK clients register automatically at `/oauth/register` with loopback or app-scheme redirects. The client opens the Connect page, which shows which app is asking and where it will return; each student enters their own Canvas address and token there. Re-check a deployment at any time with `./scripts/check-hosted.sh https://your-deployment`.
 
 A hosted server cannot read files on the student's device or open their browser, so file submissions and course nicknames are local-only. Keep deployments private to the people they are meant for.
 

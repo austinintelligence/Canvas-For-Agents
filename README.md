@@ -96,7 +96,7 @@ Canvas-authored text (titles, instructions, messages) is treated as untrusted da
 
 ## Hosted deployment
 
-For remote MCP clients that can't run a local command, deploy the same core as a Streamable HTTP server on Vercel with `./scripts/deploy-vercel.sh`. Each student authorizes through OAuth and enters their own Canvas URL and token on a private Connect page; credentials are stored encrypted per user. See [INSTALL.md](INSTALL.md#hosted-remote-mcp).
+For remote MCP clients that can't run a local command, deploy the same core as a Streamable HTTP server on Vercel with `./scripts/deploy-vercel.sh`. Each student authorizes through OAuth and enters their own Canvas URL and token on a private Connect page; credentials are stored encrypted per user. Clients identify themselves with a Client ID Metadata Document (Claude, ChatGPT) or register dynamically (Cursor, VS Code, MCP Inspector), so any standards-compliant MCP client can connect. See [INSTALL.md](INSTALL.md#hosted-remote-mcp).
 
 ## Policy
 
