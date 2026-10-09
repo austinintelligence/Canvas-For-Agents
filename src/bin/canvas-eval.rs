@@ -17,12 +17,19 @@ fn main() {
         Ok(_) => std::process::exit(2),
         Err(error) => {
             eprintln!("canvas-eval: {error}");
-            std::process::exit(2);
+            // Exit 3 (not 2) so a missing corpus is never confused with a quality-gate failure.
+            std::process::exit(3);
         }
     }
 }
 fn run() -> Result<EvalReport, EvalError> {
     let args = Args::parse();
+    for required in [args.cases.clone(), args.fixtures.join("before.json"), args.fixtures.join("after.json"), args.fixtures.join("scenarios.json")] {
+        if !required.is_file() {
+            eprintln!("canvas-eval: missing fixture {}. The evaluation corpus is not bundled with this repository; pass --cases and --fixtures to point at a local copy (see BENCHMARKS.md).", required.display());
+            std::process::exit(3);
+        }
+    }
     let cases = load_cases(&args.cases)?;
     let before = load_snapshot(&args.fixtures.join("before.json"))?;
     let after = load_snapshot(&args.fixtures.join("after.json"))?;

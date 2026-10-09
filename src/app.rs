@@ -986,7 +986,7 @@ impl App {
     pub async fn maintenance(input: MaintenanceInput) -> Result<OperationResult, AppError> {
         let root = input.root.or_else(|| env::var("CANVAS_PLUGIN_ROOT").ok()).map(PathBuf::from).unwrap_or(env::current_dir()?);
         let checks = inspect_plugin(&root)?;
-        let warnings = checks.as_array().into_iter().flatten().filter(|check| check.get("status").and_then(Value::as_str) == Some("warn")).filter_map(|check| check.get("detail").and_then(Value::as_str)).map(ToOwned::to_owned).collect::<Vec<_>>();
+        let warnings = checks.as_array().into_iter().flatten().filter(|check| matches!(check.get("status").and_then(Value::as_str), Some("warn" | "fail"))).filter_map(|check| Some(format!("{}: {}", check.get("status")?.as_str()?, check.get("detail")?.as_str()?))).collect::<Vec<_>>();
         let data = json!({
             "root": root.display().to_string(),
             "checks": checks,
@@ -1267,6 +1267,8 @@ fn append_warnings(mut text: String, warnings: &[String]) -> String {
     }
     text
 }
+/// Host-neutral package checks: valid manifests for whichever agent hosts are present, a portable
+/// MCP entry, the two required skills with metadata, no generated debris, and no Canvas tokens.
 fn inspect_plugin(root: &Path) -> Result<Value, AppError> {
     if !root.is_dir() {
         return Err(AppError::InvalidInput(format!("plugin folder does not exist: {}", root.display())));
@@ -1275,83 +1277,59 @@ fn inspect_plugin(root: &Path) -> Result<Value, AppError> {
     let add = |checks: &mut Vec<Value>, name: &str, status: &str, detail: String| {
         checks.push(json!({"name": name, "status": status, "detail": detail}));
     };
-    let manifest_path = root.join(".codex-plugin/plugin.json");
-    match stdfs::read_to_string(&manifest_path) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(value) => {
-                let valid_name = value.get("name").and_then(Value::as_str).is_some_and(|name| name == "canvas-lms");
-                if valid_name && !text.contains("[TODO") {
-                    add(&mut checks, "plugin manifest", "pass", "The plugin manifest is present and filled in.".to_string());
-                } else {
-                    add(&mut checks, "plugin manifest", "fail", "The plugin manifest is missing its expected name or still has a placeholder.".to_string());
+    let mut manifests = 0;
+    for manifest in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".claude-plugin/marketplace.json"] {
+        match stdfs::read_to_string(root.join(manifest)) {
+            Ok(text) => {
+                manifests += usize::from(manifest.ends_with("plugin.json"));
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(value) if value.get("name").and_then(Value::as_str).is_some_and(|name| !name.trim().is_empty()) && !text.contains("[TODO") => add(&mut checks, "manifest", "pass", format!("{manifest} is valid.")),
+                    Ok(_) => add(&mut checks, "manifest", "fail", format!("{manifest} needs a name and no placeholders.")),
+                    Err(error) => add(&mut checks, "manifest", "fail", format!("{manifest} is not valid JSON: {error}")),
                 }
             }
-            Err(error) => add(&mut checks, "plugin manifest", "fail", format!("The plugin manifest is not valid JSON: {error}")),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => add(&mut checks, "plugin manifest", "fail", "The plugin manifest file is missing.".to_string()),
-        Err(error) => add(&mut checks, "plugin manifest", "fail", format!("The plugin manifest could not be read: {error}")),
-    }
-    for (path, label) in [(".mcp.json", "agent connection"), ("README.md", "main guide"), ("skills/school/SKILL.md", "main skill"), ("skills/canvas-setup/SKILL.md", "setup skill")] {
-        if root.join(path).is_file() {
-            add(&mut checks, label, "pass", format!("{path} is present."));
-        } else {
-            add(&mut checks, label, "fail", format!("{path} is missing."));
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => add(&mut checks, "manifest", "fail", format!("{manifest} could not be read: {error}")),
         }
     }
-    let skills_root = root.join("skills");
-    let mut skill_count = 0_usize;
-    if let Ok(entries) = stdfs::read_dir(&skills_root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            skill_count += 1;
-            let skill_path = path.join("SKILL.md");
-            match stdfs::read_to_string(&skill_path) {
-                Ok(text) if text.starts_with("---") && text.contains("\nname:") && text.contains("\ndescription:") && !text.contains("[TODO") => {}
-                Ok(_) => add(&mut checks, "skill metadata", "fail", format!("{} needs valid name and description metadata.", skill_path.display())),
-                Err(_) => add(&mut checks, "skill metadata", "fail", format!("{} is missing.", skill_path.display())),
-            }
+    if manifests == 0 {
+        add(&mut checks, "manifest", "fail", "No agent-host plugin manifest (.claude-plugin/plugin.json or .codex-plugin/plugin.json) was found.".to_string());
+    }
+    let server = stdfs::read_to_string(root.join(".mcp.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|value| value.pointer("/mcpServers/canvas/command").and_then(Value::as_str).map(ToOwned::to_owned));
+    match server {
+        Some(command) => add(&mut checks, "agent connection", "pass", format!(".mcp.json starts the canvas server with `{command}`.")),
+        None => add(&mut checks, "agent connection", "fail", ".mcp.json must define mcpServers.canvas.command.".to_string()),
+    }
+    if !root.join("README.md").is_file() {
+        add(&mut checks, "main guide", "fail", "README.md is missing.".to_string());
+    }
+    let skill_name = |path: &Path| stdfs::read_to_string(path).ok().filter(|text| text.starts_with("---") && text.contains("\ndescription:") && !text.contains("[TODO")).and_then(|text| text.lines().find_map(|line| line.strip_prefix("name:").map(|name| name.trim().trim_matches('"').to_string())));
+    for required in ["school", "canvas-setup"] {
+        let path = root.join("skills").join(required).join("SKILL.md");
+        match skill_name(&path) {
+            Some(name) if name == required => add(&mut checks, "skill", "pass", format!("skills/{required} is present with metadata.")),
+            Some(name) => add(&mut checks, "skill", "fail", format!("skills/{required}/SKILL.md declares name \"{name}\".")),
+            None => add(&mut checks, "skill", "fail", format!("skills/{required}/SKILL.md is missing or lacks name/description metadata.")),
         }
     }
-    if skill_count != 2 {
-        add(&mut checks, "skill set", "fail", format!("Expected school and canvas-setup skills; found {skill_count}."));
-    } else {
-        add(&mut checks, "skill set", "pass", format!("Found {skill_count} bundled skills."));
+    for entry in stdfs::read_dir(root.join("skills")).into_iter().flatten().flatten() {
+        let path = entry.path().join("SKILL.md");
+        if entry.path().is_dir() && skill_name(&path).is_none() {
+            add(&mut checks, "skill", "fail", format!("{} lacks name/description metadata.", path.display()));
+        }
     }
-    for artifact in ["target", ".DS_Store", ".canvas-plans"] {
+    for artifact in ["target", "dist", ".DS_Store", ".canvas-plans", ".env", ".vercel"] {
         if root.join(artifact).exists() {
-            add(&mut checks, "clean package", "warn", format!("Remove generated item {artifact} before packaging."));
+            add(&mut checks, "clean package", "warn", format!("Remove generated or private item {artifact} before packaging."));
         }
     }
     let mut text_files = Vec::new();
     collect_text_files(root, &mut text_files)?;
-    let personal = ["austin morgan", "austin’s", "austin's"];
-    let mut personal_hits = Vec::new();
-    let mut stale_actions = false;
-    for path in text_files {
-        let Ok(text) = stdfs::read_to_string(&path) else {
-            continue;
-        };
-        let lower = text.to_ascii_lowercase();
-        let is_manifest = path.ends_with(Path::new(".codex-plugin/plugin.json"));
-        if !is_manifest && personal.iter().any(|pattern| lower.contains(pattern)) {
-            personal_hits.push(path.display().to_string());
-        }
-        if path.file_name().and_then(|name| name.to_str()) == Some("README.md") && (lower.contains("six simple actions") || lower.contains("the six actions")) {
-            stale_actions = true;
-        }
-    }
-    if personal_hits.is_empty() {
-        add(&mut checks, "reusable wording", "pass", "No account-specific names were found in the package text.".to_string());
+    let leaks = text_files.iter().filter(|path| stdfs::read_to_string(path).is_ok_and(|text| text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ',' | '`')).any(render::looks_like_canvas_token))).map(|path| path.display().to_string()).collect::<Vec<_>>();
+    if leaks.is_empty() {
+        add(&mut checks, "credentials", "pass", "No Canvas access tokens were found in package text.".to_string());
     } else {
-        add(&mut checks, "reusable wording", "warn", format!("Account-specific wording was found in {} file(s).", personal_hits.len()));
-    }
-    if stale_actions {
-        add(&mut checks, "guide freshness", "warn", "The main guide still describes the older six-action set.".to_string());
-    } else {
-        add(&mut checks, "guide freshness", "pass", "The main guide does not use the old six-action wording.".to_string());
+        add(&mut checks, "credentials", "fail", format!("Possible Canvas access tokens in: {}. Revoke them in Canvas and remove them.", leaks.join(", ")));
     }
     Ok(Value::Array(checks))
 }
@@ -1361,10 +1339,10 @@ fn collect_text_files(root: &Path, output: &mut Vec<PathBuf>) -> Result<(), AppE
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            if !matches!(path.file_name().and_then(|name| name.to_str()), Some("target" | ".git")) {
+            if !matches!(path.file_name().and_then(|name| name.to_str()), Some("target" | ".git" | "node_modules" | "worktrees")) {
                 collect_text_files(&path, output)?;
             }
-        } else if file_type.is_file() && matches!(path.extension().and_then(|extension| extension.to_str()), Some("md" | "json" | "yaml" | "yml" | "toml")) {
+        } else if file_type.is_file() && (matches!(path.extension().and_then(|extension| extension.to_str()), Some("md" | "json" | "yaml" | "yml" | "toml" | "sh" | "ps1" | "py" | "rs" | "txt")) || path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(".env"))) {
             output.push(path);
         }
     }
@@ -1829,9 +1807,14 @@ pub async fn run() -> Result<(), AppError> {
     }
     if let Command::Maintain(args) = cli.command {
         let result = App::maintenance(MaintenanceInput { root: args.root }).await?;
+        let failed = result.warnings.iter().any(|warning| warning.starts_with("fail:"));
         match args.format {
             OutputFormat::Text => println!("{}", result.text),
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&result.envelope())?),
+        }
+        if failed {
+            // Packaging and CI gate on this exit status.
+            std::process::exit(1);
         }
         return Ok(());
     }

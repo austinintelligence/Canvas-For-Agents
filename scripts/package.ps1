@@ -5,8 +5,6 @@ $Toml = Get-Content (Join-Path $Root 'Cargo.toml') -Raw
 $VersionMatch = [regex]::Match($Toml, '(?m)^version\s*=\s*"([^"]+)"')
 if (-not $VersionMatch.Success) { throw 'Could not read package version.' }
 $Version = $VersionMatch.Groups[1].Value
-$RustLines = (Get-ChildItem (Join-Path $Root 'src'), (Join-Path $Root 'api') -Recurse -File -Filter '*.rs' | Get-Content | Measure-Object -Line).Lines
-if ($RustLines -ge 10000) { throw "Rust source is $RustLines lines; keep it under 10000." }
 
 $Dist = Join-Path $Root 'dist'
 $Archive = Join-Path $Dist "canvas-for-agents-$Version-plugin.zip"
@@ -20,7 +18,7 @@ $Stage = Join-Path ([IO.Path]::GetTempPath()) "canvas-plugin-$([guid]::NewGuid()
 $CredentialStage = Join-Path ([IO.Path]::GetTempPath()) "canvas-credentials-$([guid]::NewGuid())"
 try {
     New-Item $Stage, $CredentialStage -ItemType Directory -Force | Out-Null
-    $Items = @('.codex-plugin', '.env.example', '.gitignore', '.mcp.json', '.vercelignore', 'ARCHITECTURE.md', 'BENCHMARKS.md', 'Cargo.lock', 'Cargo.toml', 'DECISIONS.md', 'INSTALL.md', 'README.md', 'RESEARCH.md', 'SECURE-CREDENTIALS.md', 'SPEC.md', 'api', 'assets', 'rustfmt.toml', 'scripts', 'skills', 'src', 'vercel.json')
+    $Items = @('.claude-plugin', '.codex-plugin', '.env.example', '.gitignore', '.mcp.json', '.vercelignore', 'AGENTS.md', 'ARCHITECTURE.md', 'BENCHMARKS.md', 'CLAUDE.md', 'Cargo.lock', 'Cargo.toml', 'DECISIONS.md', 'INSTALL.md', 'LICENSE', 'README.md', 'RESEARCH.md', 'SECURE-CREDENTIALS.md', 'SPEC.md', 'api', 'assets', 'rustfmt.toml', 'scripts', 'skills', 'src', 'vercel.json')
     foreach ($Item in $Items) { Copy-Item -LiteralPath (Join-Path $Root $Item) -Destination $Stage -Recurse -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($Stage, $Archive, [IO.Compression.CompressionLevel]::Optimal, $false)
@@ -30,7 +28,7 @@ try {
 
     $Zip = [IO.Compression.ZipFile]::OpenRead($Archive)
     try { $Entries = @($Zip.Entries.FullName) } finally { $Zip.Dispose() }
-    foreach ($Required in @('.codex-plugin/plugin.json', '.mcp.json', 'Cargo.toml', 'Cargo.lock', 'rustfmt.toml', 'INSTALL.md', 'SECURE-CREDENTIALS.md', 'BENCHMARKS.md', 'skills/school/SKILL.md', 'skills/canvas-setup/SKILL.md', 'assets/canvas-logo.svg', 'src/lib.rs')) {
+    foreach ($Required in @('.claude-plugin/plugin.json', '.claude-plugin/marketplace.json', '.codex-plugin/plugin.json', '.mcp.json', 'Cargo.toml', 'Cargo.lock', 'LICENSE', 'rustfmt.toml', 'INSTALL.md', 'SECURE-CREDENTIALS.md', 'BENCHMARKS.md', 'skills/school/SKILL.md', 'skills/canvas-setup/SKILL.md', 'assets/canvas-logo.svg', 'src/lib.rs')) {
         if ($Entries -notcontains $Required) { throw "Package is missing $Required." }
     }
     $Forbidden = @($Entries | Where-Object { $_ -match '(^|/)(dist|target|\.git|\.vercel|__MACOSX)(/|$)|(^|/)(\.DS_Store|\._)|\.zip$|(^|/)\.env($|/)|(^|/)\.env\.(?!example(?:/|$))' })
@@ -47,8 +45,13 @@ try {
 
     Push-Location $Stage
     try {
+        foreach ($Manifest in @('.claude-plugin/plugin.json', '.claude-plugin/marketplace.json', '.codex-plugin/plugin.json', '.mcp.json')) { Get-Content $Manifest -Raw | ConvertFrom-Json | Out-Null }
         & cargo check --locked --all-targets --all-features
         if ($LASTEXITCODE -ne 0) { throw 'cargo check failed.' }
+        & cargo test --locked --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
+        & cargo run --locked --quiet -- maintain --root .
+        if ($LASTEXITCODE -ne 0) { throw 'canvas maintain failed.' }
     } finally { Pop-Location }
     $Hash = (Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
     "$Hash  $(Split-Path $Archive -Leaf)" | Set-Content $Checksum

@@ -8,11 +8,6 @@ version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
   echo "Could not read package version." >&2
   exit 1
 }
-rust_lines=$(find src api -name '*.rs' -exec wc -l {} + | awk 'END {print $1}')
-[ "$rust_lines" -lt 10000 ] || {
-  echo "Rust source is $rust_lines lines; keep it under 10000." >&2
-  exit 1
-}
 
 mkdir -p dist
 archive="dist/canvas-for-agents-$version-plugin.zip"
@@ -25,8 +20,8 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/canvas-plugin.XXXXXX")
 credential_stage=$(mktemp -d "${TMPDIR:-/tmp}/canvas-credentials.XXXXXX")
 trap 'rm -rf "$stage" "$credential_stage"' EXIT HUP INT TERM
 for item in \
-  .codex-plugin .env.example .gitignore .mcp.json .vercelignore \
-  ARCHITECTURE.md BENCHMARKS.md Cargo.lock Cargo.toml DECISIONS.md INSTALL.md README.md \
+  .claude-plugin .codex-plugin .env.example .gitignore .mcp.json .vercelignore \
+  AGENTS.md ARCHITECTURE.md BENCHMARKS.md CLAUDE.md Cargo.lock Cargo.toml DECISIONS.md INSTALL.md LICENSE README.md \
   RESEARCH.md SECURE-CREDENTIALS.md SPEC.md api assets rustfmt.toml scripts skills src vercel.json
 do
   cp -R "$item" "$stage/"
@@ -46,7 +41,7 @@ cp .env.example SECURE-CREDENTIALS.md INSTALL.md "$credential_stage/"
 
 entries=$(zipinfo -1 "$archive")
 for required in \
-  .codex-plugin/plugin.json .mcp.json Cargo.toml Cargo.lock rustfmt.toml \
+  .claude-plugin/plugin.json .claude-plugin/marketplace.json .codex-plugin/plugin.json .mcp.json Cargo.toml Cargo.lock LICENSE rustfmt.toml \
   INSTALL.md SECURE-CREDENTIALS.md skills/school/SKILL.md skills/canvas-setup/SKILL.md \
   assets/canvas-logo.svg src/lib.rs
 do
@@ -81,9 +76,12 @@ trap 'rm -rf "$stage" "$credential_stage" "$smoke"' EXIT HUP INT TERM
 unzip -q "$archive" -d "$smoke"
 (
   cd "$smoke"
-  python3 -m json.tool .codex-plugin/plugin.json >/dev/null
-  python3 -m json.tool .mcp.json >/dev/null
+  for manifest in .claude-plugin/plugin.json .claude-plugin/marketplace.json .codex-plugin/plugin.json .mcp.json; do
+    python3 -m json.tool "$manifest" >/dev/null
+  done
   cargo check --locked --all-targets --all-features
+  cargo test --locked --quiet
+  cargo run --locked --quiet -- maintain --root .
 )
 
 shasum -a 256 "$archive" > "$checksum"

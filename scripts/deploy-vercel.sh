@@ -35,10 +35,23 @@ project_name=$(node -e '
   echo "Could not read the linked Vercel project name." >&2
   exit 1
 }
-public_base_url="https://${project_name}.vercel.app"
+# Override with PUBLIC_BASE_URL when the project is served from a custom domain.
+public_base_url=${PUBLIC_BASE_URL:-"https://${project_name}.vercel.app"}
+public_base_url=${public_base_url%/}
+case "$public_base_url" in
+  https://*) ;;
+  *) echo "PUBLIC_BASE_URL must begin with https://" >&2; exit 1 ;;
+esac
 
-printf "Default Canvas address shown during Connect (optional): "
-IFS= read -r canvas_base_url
+# CANVAS_DEFAULT_BASE_URL only pre-fills the Connect page; set it (or leave it empty) to skip the prompt.
+if [ "${CANVAS_DEFAULT_BASE_URL+set}" = set ]; then
+  canvas_base_url=$CANVAS_DEFAULT_BASE_URL
+elif [ -t 0 ]; then
+  printf "Default Canvas address shown during Connect (optional): "
+  IFS= read -r canvas_base_url
+else
+  canvas_base_url=
+fi
 case "$canvas_base_url" in
   ""|https://*) ;;
   *) echo "Canvas address must be blank or begin with https://" >&2; exit 1 ;;
@@ -80,7 +93,7 @@ printf "%s" "$public_base_url" | vc env add PUBLIC_BASE_URL preview --force
 if ! vc env ls production --no-color 2>/dev/null | grep -Eq 'KV_REST_API_URL|UPSTASH_REDIS_REST_URL'; then
   echo "Provisioning encrypted credential and approval storage. Choose Upstash Redis's free plan if prompted."
   vc integration add upstash \
-    --name canvas-for-agents-state \
+    --name "${UPSTASH_INTEGRATION_NAME:-canvas-for-agents-state}" \
     --environment production \
     --no-env-pull
 fi
@@ -95,9 +108,11 @@ case "$deployment_url" in
 esac
 server_url="${public_base_url}/mcp"
 
-"$root/scripts/check-hosted.sh" "$deployment_url"
+# Verify the public URL clients will use; immutable deployment URLs are often behind Vercel Deployment Protection.
+"$root/scripts/check-hosted.sh" "$public_base_url"
 
 echo
-echo "Deployment verified. ChatGPT requests each user's Canvas credentials during Connect."
-echo "Server URL: $server_url"
-echo "ChatGPT Work authentication choice: OAuth"
+echo "Deployment verified: $deployment_url"
+echo "MCP server URL: $server_url"
+echo "Add it as a custom MCP connector with OAuth in your client (for example Claude, ChatGPT, Cursor, or VS Code)."
+echo "Each student enters their own Canvas URL and token on the Connect page, never in chat."

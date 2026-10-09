@@ -721,7 +721,7 @@ fn has_credential_param(lower: &str) -> bool {
     })
 }
 /// Canvas personal access tokens look like `<digits>~<long alphanumeric>`.
-fn looks_like_canvas_token(value: &str) -> bool {
+pub(crate) fn looks_like_canvas_token(value: &str) -> bool {
     value.split_once('~').is_some_and(|(prefix, secret)| !prefix.is_empty() && prefix.len() <= 10 && prefix.bytes().all(|b| b.is_ascii_digit()) && secret.len() >= 30 && secret.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 /// `Some(marker)` when a URL or path carries credentials; ordinary fragments like `#heading=h.1` are kept.
@@ -850,7 +850,9 @@ mod tests {
     fn prose_keeps_structure_and_loses_only_the_secret() {
         let comment = "Fix intro.\n2. Add thesis.\nSee https://files.test/doc.pdf?verifier=abc123 for the rubric.";
         assert_eq!(scrub_string(comment), "Fix intro.\n2. Add thesis.\nSee [signed URL removed] for the rubric.");
-        assert_eq!(scrub_string("token 1234~AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 leaked"), "token [Canvas token removed] leaked");
+        // Built at runtime so the repository itself never contains a token-shaped literal.
+        let fake_token = format!("1234~{}", "Ab9".repeat(14));
+        assert_eq!(scrub_string(&format!("token {fake_token} leaked")), "token [Canvas token removed] leaked");
         assert_eq!(scrub_string("use Bearer abcdefghijklmnop1234 here"), "use Bearer [bearer credential removed] here");
         assert_eq!(scrub_string("design=modern layout"), "design=modern layout", "sig= only matches at a parameter boundary");
         assert_eq!(scrub_string("https://docs.google.com/document/d/x/edit#heading=h.1"), "https://docs.google.com/document/d/x/edit#heading=h.1");
