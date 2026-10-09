@@ -157,14 +157,14 @@ impl CanvasSession {
     }
     pub async fn active_courses(&self, limit: usize) -> Result<Arc<[Value]>, AppError> {
         if let Some(entry) = self.course_cache.read().await.as_ref()
-            && entry.fetched.elapsed() < Duration::from_secs(15)
+            && entry.fetched.elapsed() < COURSE_CACHE_TTL
             && entry.limit >= limit
         {
             return Ok(Arc::clone(&entry.values));
         }
         let _gate = self.course_gate.lock().await;
         if let Some(entry) = self.course_cache.read().await.as_ref()
-            && entry.fetched.elapsed() < Duration::from_secs(15)
+            && entry.fetched.elapsed() < COURSE_CACHE_TTL
             && entry.limit >= limit
         {
             return Ok(Arc::clone(&entry.values));
@@ -1276,6 +1276,9 @@ fn readiness_gate(current: &Value, target: &EntityRef, action: &ActionInput) -> 
     Ok(())
 }
 const MAX_READ_RETRIES: u32 = 3;
+/// Active courses change about once a term, and writes clear every cache, so most agent turns can
+/// skip refetching them. Assignment, planner, and activity data keep their short TTLs.
+const COURSE_CACHE_TTL: Duration = Duration::from_secs(120);
 /// Exponential backoff with jitter, honoring Retry-After but capped so hosted calls fit their deadline.
 fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
     let base = retry_after.map_or_else(|| Duration::from_millis(500 * 2_u64.saturating_pow(attempt)), Duration::from_secs);
