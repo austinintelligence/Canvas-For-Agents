@@ -1,4 +1,0 @@
-interface:
-  display_name: Austin School
-  short_description: Local-first school state, tasks, artifacts, and reality evidence
-  default_prompt: "Use Austin School to find what matters now, reconcile Canvas with local work, and prepare verified drafts."

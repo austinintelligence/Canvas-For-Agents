@@ -1667,7 +1667,7 @@ mod tests {
         assert_eq!(source.items.len(), RETRIEVAL_BUDGET + 1);
         assert!(source.items.iter().any(|item| item["kind"] == "todo"));
         assert!(source.warnings.iter().any(|warning| warning.contains("activity") && warning.contains("capped")));
-        let envelope = OperationResult { text: "activity".into(), data: Value::Array(source.items), artifacts: Vec::new(), warnings: source.warnings }.envelope();
+        let envelope = OperationResult { text: "activity".into(), data: Value::Array(source.items), artifacts: Vec::new(), warnings: source.warnings, next_action: None }.envelope();
         assert_eq!(envelope.status, crate::model::OutcomeStatus::Partial);
         assert!(envelope.completeness.truncated);
     }

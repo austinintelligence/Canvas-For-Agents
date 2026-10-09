@@ -21,12 +21,16 @@ context once → acquire named resources → extract prompts once → draft once
 2. Preserve originals and use a unique draft filename.
 3. Reuse stable references and local digests; never pass expiring URLs to workers.
 4. Check every answer, claim, citation, control, link, filename, and accepted format.
-5. Render all pages/slides when layout matters; reread the exact live Google file.
+5. Render all pages/slides when layout matters; reread the exact live file after editing a cloud document.
 6. Return `DRAFT READY`, `NEEDS INPUT`, or `BLOCKED`, plus the artifact and short verification evidence. A draft is never submission evidence.
 
-## Model routing
+## Voice
 
-Use GPT-5.6 Luna high as coordinator. Simple text needs no subagent. Mechanical extraction/population may use one Luna low/medium worker; hard ambiguity or format preservation may use one Luna high worker. Use one independent Luna QA worker only when multiple prompts, sources, controls, or layout create real defect risk. Max is exceptional; Sol and Terra are out of scope.
+Write in the student's own voice. Infer it from writing the student has shared in this conversation or asks you to match; otherwise use plain, clear, grade-appropriate prose. Never imitate a teacher's or classmate's work.
+
+## Delegation
+
+Simple text needs no subagent. If your host supports subagents, delegate only mechanical extraction or template population, and add one independent QA pass only when multiple prompts, sources, controls, or layout create real defect risk. Use whatever models your host provides; this skill does not depend on a specific one.
 
 Workers receive only assignment constraints, extracted prompts, necessary sources, output path, voice rule, and validation contract. Never send tokens, browser state, raw Canvas dumps, unrelated profile data, or the whole conversation.
 

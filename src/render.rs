@@ -467,10 +467,17 @@ pub fn parse_reference(raw: &str) -> Option<EntityRef> {
     };
     Some(EntityRef { kind, id, course_id, title: raw.to_string(), endpoint })
 }
+/// A course-less `kind:id` reference (as emitted by snapshot search and change feeds).
+/// Returns `(kind, id)` so the caller can look the ID up across the student's courses.
+pub fn short_reference(raw: &str) -> Option<(&'static str, &str)> {
+    let (kind, id) = raw.trim().split_once(':')?;
+    let kind = ["assignment", "page", "discussion", "module", "file"].into_iter().find(|known| kind.eq_ignore_ascii_case(known))?;
+    (safe_segment(id) && !id.contains('/')).then_some((kind, id))
+}
 pub fn parse_canvas_url(raw: &str, base_url: &str) -> Result<Option<EntityRef>, AppError> {
     let url = match url::Url::parse(raw) {
-        Ok(url) => url,
-        Err(_) => return Ok(None),
+        Ok(url) if matches!(url.scheme(), "http" | "https") => url,
+        _ => return Ok(None),
     };
     let base = url::Url::parse(base_url)?;
     if url.scheme() != base.scheme() || url.host_str() != base.host_str() || url.port_or_known_default() != base.port_or_known_default() {
@@ -643,6 +650,19 @@ fn format_date(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn emitted_references_round_trip_and_titles_with_colons_are_not_links() {
+        let assignment = EntityRef { kind: "assignment".into(), id: "34".into(), course_id: Some("12".into()), title: "Lab".into(), endpoint: "/api/v1/courses/12/assignments/34".into() };
+        assert_eq!(assignment.key(), "course:12/assignment:34");
+        let parsed = parse_reference(&assignment.key()).expect("full reference parses");
+        assert_eq!((parsed.kind.as_str(), parsed.id.as_str(), parsed.endpoint.as_str()), ("assignment", "34", "/api/v1/courses/12/assignments/34"));
+        assert_eq!(short_reference("assignment:34"), Some(("assignment", "34")));
+        assert_eq!(short_reference("Quiz: Chapter 3"), None);
+        for title in ["Quiz: Chapter 3", "HW:Ch3", "assignment:34"] {
+            assert!(parse_canvas_url(title, "https://school.instructure.com").expect("not an error").is_none(), "{title} is not a link");
+        }
+        assert!(parse_canvas_url("https://other.example.com/courses/1", "https://school.instructure.com").is_err());
+    }
     use crate::model::View;
     use serde_json::json;
     #[test]
@@ -697,7 +717,7 @@ mod tests {
     }
     #[test]
     fn canonical_envelope_redacts_commit_shaped_payloads() {
-        let result = crate::model::OperationResult { text: "done".into(), data: json!({"submission":{"upload_url":"/uploads/file?signature=secret&expires=9"},"preview_url":"https://school.test/private"}), artifacts: Vec::new(), warnings: Vec::new() };
+        let result = crate::model::OperationResult { text: "done".into(), data: json!({"submission":{"upload_url":"/uploads/file?signature=secret&expires=9"},"preview_url":"https://school.test/private"}), artifacts: Vec::new(), warnings: Vec::new(), next_action: None };
         let envelope = result.envelope();
         let serialized = serde_json::to_string(&envelope).unwrap();
         assert!(!serialized.contains("signature=secret"));

@@ -156,7 +156,7 @@ impl App {
             "timezone": profile.timezone,
             "student_context": saved,
         });
-        Ok(OperationResult { text: format!("Canvas profile {} is ready with {} remembered courses.", profile.name, saved.as_ref().map_or(0, |value| value.courses.len())), data, artifacts: Vec::new(), warnings })
+        Ok(OperationResult { text: format!("Canvas profile {} is ready with {} remembered courses.", profile.name, saved.as_ref().map_or(0, |value| value.courses.len())), data, artifacts: Vec::new(), warnings, next_action: None })
     }
     pub async fn remember_context(&self, course: String, alias: Option<String>, period: Option<String>, source: Option<String>, confidence: Option<f32>) -> Result<OperationResult, AppError> {
         if alias.as_deref().is_none_or(|value| value.trim().is_empty()) && period.as_deref().is_none_or(|value| value.trim().is_empty()) {
@@ -181,7 +181,7 @@ impl App {
         let saved_confidence = confidence.unwrap_or(1.0);
         let saved = tokio::task::spawn_blocking(move || context::remember_hint(&profile_name, &base_url, &saved_course_id, saved_alias.as_deref(), saved_period.as_deref(), Some(&saved_source), Some(saved_confidence))).await.map_err(|error| AppError::Config(format!("student context task failed: {error}")))??;
         let course = saved.profiles.iter().find(|item| item.profile == profile.name && item.base_url == profile.base_url).and_then(|item| item.courses.iter().find(|item| item.id.as_deref() == Some(&course_id))).cloned();
-        Ok(OperationResult { text: "Remembered the confirmed course mapping.".to_string(), data: json!({"course": course}), artifacts: Vec::new(), warnings: Vec::new() })
+        Ok(OperationResult { text: "Remembered the confirmed course mapping.".to_string(), data: json!({"course": course}), artifacts: Vec::new(), warnings: Vec::new(), next_action: None })
     }
     pub async fn open_in_browser(&self, target: String, course: Option<String>) -> Result<OperationResult, AppError> {
         if target.trim().is_empty() {
@@ -205,7 +205,7 @@ impl App {
         let session_url = session.session_url(Some(&return_to)).await?;
         crate::browser::open_secret_url(&session_url)?;
         drop(session_url);
-        Ok(OperationResult { text: "Opened the exact Canvas page in the available system browser.".to_string(), data: json!({"opened": true}), artifacts: Vec::new(), warnings: Vec::new() })
+        Ok(OperationResult { text: "Opened the exact Canvas page in the available system browser.".to_string(), data: json!({"opened": true}), artifacts: Vec::new(), warnings: Vec::new(), next_action: None })
     }
     async fn bootstrap_student_context(&self, courses: &[Value]) -> Result<(), AppError> {
         let profile = self.profile()?;
@@ -266,7 +266,7 @@ impl App {
                 })
                 .collect(),
         );
-        Some(OperationResult { text: format!("Found {} matching Canvas item(s) in the current academic snapshot.", hits.len()), data, artifacts: Vec::new(), warnings: Vec::new() })
+        Some(OperationResult { text: format!("Found {} matching Canvas item(s) in the current academic snapshot.", hits.len()), data, artifacts: Vec::new(), warnings: Vec::new(), next_action: None })
     }
     async fn update_academic_runtime(&self, courses: &[Value], items: &[Value], warnings: &[String], observed_at: DateTime<Utc>, refresh_sequence: Option<u64>) -> Result<(Option<SnapshotDiff>, String, bool), AppError> {
         let newer = AcademicRuntime::from_canvas_observed_at(courses, items, warnings, observed_at, refresh_sequence).map_err(|error| AppError::Config(format!("Academic snapshot could not be normalized: {error}")))?;
@@ -354,6 +354,7 @@ impl App {
             }),
             artifacts: Vec::new(),
             warnings,
+            next_action: None,
         })
     }
     pub async fn search(&self, input: SearchInput) -> Result<OperationResult, AppError> {
@@ -446,7 +447,7 @@ impl App {
             text.push_str("\n\nSome Canvas areas could not be read:\n");
             text.push_str(&retrieval_warnings.join("\n"));
         }
-        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings: retrieval_warnings })
+        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings: retrieval_warnings, next_action: None })
     }
     pub async fn read(&self, input: ReadInput) -> Result<OperationResult, AppError> {
         if input.targets.is_empty() {
@@ -505,7 +506,7 @@ impl App {
         warnings.sort();
         warnings.dedup();
         let text = render::read_results(&records, &view);
-        Ok(OperationResult { text, data: Value::Array(records), artifacts: Vec::new(), warnings })
+        Ok(OperationResult { text, data: Value::Array(records), artifacts: Vec::new(), warnings, next_action: None })
     }
     pub async fn save(&self, input: SaveInput) -> Result<OperationResult, AppError> {
         if input.targets.is_empty() {
@@ -564,7 +565,7 @@ impl App {
             }
         }
         let text = render::saved_results(&artifacts);
-        Ok(OperationResult { text, data: serde_json::to_value(&artifacts)?, artifacts, warnings: Vec::new() })
+        Ok(OperationResult { text, data: serde_json::to_value(&artifacts)?, artifacts, warnings: Vec::new(), next_action: None })
     }
     pub async fn plan(&self, input: PlanInput) -> Result<OperationResult, AppError> {
         if input.actions.is_empty() {
@@ -593,7 +594,8 @@ impl App {
         let record = PlanRecord { schema_version: "canvas.plan.v2".to_string(), token: token.clone(), profile: profile.name.clone(), base_url: profile.base_url.clone(), user_id, created_at, expires_at, nonce, actions: planned, fingerprint, committed: false, uncertain: false };
         self.inner.plans.save(&record).await?;
         let text = render::plan_preview(&record);
-        Ok(OperationResult { text, data: serde_json::to_value(record)?, artifacts: Vec::new(), warnings: Vec::new() })
+        let next_action = NextAction::ask_user("Show this exact preview to the user and get fresh, explicit approval. Only after they approve, call school_commit with these arguments. If they change anything, prepare again.", Some(("school_commit", json!({"plan": token}))));
+        Ok(OperationResult { text, data: serde_json::to_value(record)?, artifacts: Vec::new(), warnings: Vec::new(), next_action: Some(next_action) })
     }
     pub async fn commit(&self, input: CommitInput) -> Result<OperationResult, AppError> {
         let claim = self.inner.plans.claim(&input.plan).await?;
@@ -677,7 +679,7 @@ impl App {
         record.uncertain = false;
         self.inner.plans.save(&record).await?;
         let text = render::commit_results(&completed);
-        Ok(OperationResult { text, data: Value::Array(completed), artifacts: Vec::new(), warnings: Vec::new() })
+        Ok(OperationResult { text, data: Value::Array(completed), artifacts: Vec::new(), warnings: Vec::new(), next_action: None })
     }
     pub async fn api(&self, input: ApiInput) -> Result<OperationResult, AppError> {
         if !input.path.starts_with("/api/") {
@@ -707,10 +709,10 @@ impl App {
             render::atomic_write(&destination, &serde_json::to_vec_pretty(&safe_data)?).await?;
             let bytes = fs::metadata(&destination).await?.len();
             let artifact = Artifact { path: destination.display().to_string(), bytes, kind: "api-read".to_string() };
-            return Ok(OperationResult { text: format!("Saved the Canvas read — {bytes} bytes — {}", destination.display()), data: json!(artifact), artifacts: vec![artifact], warnings: Vec::new() });
+            return Ok(OperationResult { text: format!("Saved the Canvas read — {bytes} bytes — {}", destination.display()), data: json!(artifact), artifacts: vec![artifact], warnings: Vec::new(), next_action: None });
         }
         let projected = render::project_value(data, &input.select, limit);
-        Ok(OperationResult { text: render::json_as_text(&projected), data: projected, artifacts: Vec::new(), warnings: Vec::new() })
+        Ok(OperationResult { text: render::json_as_text(&projected), data: projected, artifacts: Vec::new(), warnings: Vec::new(), next_action: None })
     }
     pub async fn agenda(&self, input: AgendaInput) -> Result<OperationResult, AppError> {
         let timezone = self.inner.profile.as_ref().and_then(|p| p.timezone.as_deref());
@@ -761,7 +763,7 @@ impl App {
             }
         });
         let text = append_warnings(render::agenda_results(date, &data), &warnings);
-        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings })
+        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings, next_action: None })
     }
     pub async fn review(&self, input: ReviewInput) -> Result<OperationResult, AppError> {
         let timezone = self.inner.profile.as_ref().and_then(|p| p.timezone.as_deref());
@@ -824,7 +826,7 @@ impl App {
             }
         });
         let text = append_warnings(render::review_results(from, to, &data), &warnings);
-        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings })
+        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings, next_action: None })
     }
     pub async fn assignment_context(&self, input: AssignmentContextInput) -> Result<OperationResult, AppError> {
         if input.target.trim().is_empty() {
@@ -871,9 +873,10 @@ impl App {
         let mut text = render::read_results(std::slice::from_ref(&record), &View::Context);
         text.push_str("\n\nNext: ");
         text.push_str(task.route.next_action);
+        let next_action = NextAction::host_action(task.route.next_action);
         let data = json!({"task": task, "source": record});
         let text = append_warnings(text, &warnings);
-        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings })
+        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings, next_action: Some(next_action) })
     }
     pub async fn resources(&self, input: ResourcesInput) -> Result<OperationResult, AppError> {
         let limit = input.limit.unwrap_or(20).clamp(1, 50);
@@ -897,7 +900,7 @@ impl App {
         }
         warnings.sort();
         let data = json!({"items": found.data, "saved": saved});
-        Ok(OperationResult { text, data, artifacts, warnings })
+        Ok(OperationResult { text, data, artifacts, warnings, next_action: None })
     }
     pub async fn maintenance(input: MaintenanceInput) -> Result<OperationResult, AppError> {
         let root = input.root.or_else(|| env::var("CANVAS_PLUGIN_ROOT").ok()).map(PathBuf::from).unwrap_or(env::current_dir()?);
@@ -907,7 +910,7 @@ impl App {
             "root": root.display().to_string(),
             "checks": checks,
         });
-        Ok(OperationResult { text: render::maintenance_results(&data), data, artifacts: Vec::new(), warnings })
+        Ok(OperationResult { text: render::maintenance_results(&data), data, artifacts: Vec::new(), warnings, next_action: None })
     }
     async fn resolve_course_scope(&self, within: &[String], courses: &[Value]) -> Result<Option<String>, AppError> {
         self.bootstrap_student_context(courses).await?;
@@ -917,39 +920,17 @@ impl App {
         let Some(value) = within.first() else {
             return Ok(None);
         };
-        let normalized = render::normalize_name(value);
-        let active_ids = courses.iter().filter_map(|course| course.get("id").and_then(Value::as_str)).collect::<std::collections::BTreeSet<_>>();
-        let mut matched_ids = courses
+        let saved = self.inner.profile.as_ref().filter(|profile| durable_context_enabled(profile)).and_then(|profile| context::load_profile(&profile.name, &profile.base_url).ok().flatten());
+        let aliases = saved
             .iter()
-            .filter(|course| {
-                let name = render::normalize_name(course.get("name").and_then(Value::as_str).unwrap_or(""));
-                let code = render::normalize_name(course.get("course_code").and_then(Value::as_str).unwrap_or(""));
-                let teacher = course.get("teachers").and_then(Value::as_array).map(|teachers| teachers.iter().any(|teacher| render::normalize_name(teacher.get("display_name").or_else(|| teacher.get("name")).and_then(Value::as_str).unwrap_or("")) == normalized)).unwrap_or(false);
-                name == normalized || code == normalized || teacher
+            .flat_map(|saved| saved.courses.iter())
+            .filter_map(|course| {
+                let id = course.id.clone()?;
+                let names = course.aliases.iter().flatten().chain(course.period.iter()).chain(course.teacher.iter()).chain(course.name.iter()).chain(course.code.iter()).cloned().collect();
+                Some((id, names))
             })
-            .filter_map(|course| course.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
-            .collect::<std::collections::BTreeSet<_>>();
-        if let Some(profile) = self.inner.profile.as_ref().filter(|profile| durable_context_enabled(profile))
-            && let Some(saved) = context::load_profile(&profile.name, &profile.base_url).ok().flatten()
-        {
-            matched_ids.extend(saved.courses.iter().filter_map(|course| {
-                if course.id.as_deref().is_none_or(|id| !active_ids.contains(id)) {
-                    return None;
-                }
-                let matches = course.aliases.as_deref().unwrap_or_default().iter().chain(course.period.iter()).chain(course.teacher.iter()).chain(course.name.iter()).chain(course.code.iter()).any(|candidate| render::normalize_name(candidate) == normalized);
-                matches.then(|| course.id.clone()).flatten()
-            }));
-        }
-        if matched_ids.len() == 1 {
-            return Ok(matched_ids.into_iter().next());
-        }
-        if matched_ids.len() > 1 {
-            return Err(AppError::Ambiguous(format!("course scope \"{value}\" matches {} courses; specify an ID or code", matched_ids.len())));
-        }
-        if value.starts_with("course:") {
-            return Ok(Some(value.trim_start_matches("course:").to_string()));
-        }
-        Err(AppError::NotFound(format!("course \"{value}\"")))
+            .collect::<Vec<_>>();
+        match_course_scope(value, courses, &aliases)
     }
     async fn resolve_target(&self, session: &CanvasSession, target: &str, within: &[String], courses: &[Value]) -> Result<EntityRef, AppError> {
         if target.trim().is_empty() {
@@ -961,11 +942,17 @@ impl App {
         if let Some(reference) = render::parse_canvas_url(target, session.base_url())? {
             return Ok(reference);
         }
-        let (qualified_course, qualified_title) = target.split_once('>').map(|(course, title)| (Some(course.trim()), title.trim())).unwrap_or((None, target.trim()));
+        let short = render::short_reference(target);
+        let (qualified_course, qualified_title) = match short {
+            Some((_, id)) => (None, id),
+            None => target.split_once('>').map(|(course, title)| (Some(course.trim()), title.trim())).unwrap_or((None, target.trim())),
+        };
+        let kind_allowed = |item: &Value| short.is_none_or(|(kind, _)| item.get("kind").and_then(Value::as_str) == Some(kind));
+        let id_only = |item: &Value| short.is_none() || item.get("id").and_then(Value::as_str) == Some(qualified_title);
         let normalized = render::normalize_name(qualified_title);
         let scope = if let Some(course) = qualified_course { if within.is_empty() { self.resolve_course_scope(&[course.to_string()], courses).await? } else { self.resolve_course_scope(within, courses).await? } } else { self.resolve_course_scope(within, courses).await? };
         let mut matches = Vec::new();
-        for course in courses {
+        for course in courses.iter().filter(|_| short.is_none()) {
             let course_id = course.get("id").and_then(Value::as_str).unwrap_or_default();
             if scope.as_deref().is_some_and(|id| id != course_id) {
                 continue;
@@ -981,7 +968,7 @@ impl App {
         let assignment_kinds = ["assignment".to_string()];
         for item in session.search_sources(courses, scope.as_deref(), &assignment_kinds, 100).await?.items {
             let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-            if item.get("id").and_then(Value::as_str) != Some(qualified_title) && render::normalize_name(title) != normalized {
+            if !kind_allowed(&item) || !id_only(&item) || (item.get("id").and_then(Value::as_str) != Some(qualified_title) && render::normalize_name(title) != normalized) {
                 continue;
             }
             let Some(reference) = item.get("reference").and_then(Value::as_str).and_then(render::parse_reference) else {
@@ -993,7 +980,7 @@ impl App {
             let kinds = ["module".to_string(), "page".to_string(), "file".to_string(), "discussion".to_string()];
             for item in session.search_sources(courses, scope.as_deref(), &kinds, 100).await?.items {
                 let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-                if item.get("id").and_then(Value::as_str) != Some(qualified_title) && render::normalize_name(title) != normalized {
+                if !kind_allowed(&item) || !id_only(&item) || (item.get("id").and_then(Value::as_str) != Some(qualified_title) && render::normalize_name(title) != normalized) {
                     continue;
                 }
                 let Some(reference) = item.get("reference").and_then(Value::as_str).and_then(render::parse_reference) else {
@@ -1040,6 +1027,55 @@ impl App {
             })
             .collect::<Vec<_>>();
         Ok(Some((items, source.warnings)))
+    }
+}
+/// Resolve one course scope. Precedence: exact ID (bare or `course:ID`), then exact
+/// name/code/teacher/remembered alias, then a unique whole-word phrase in the name or code
+/// (so "Biology" finds "AP Biology - Period 2"). Ambiguity and misses name the candidates.
+fn match_course_scope(value: &str, courses: &[Value], aliases: &[(String, Vec<String>)]) -> Result<Option<String>, AppError> {
+    let normalized = render::normalize_name(value);
+    let id_query = normalized.strip_prefix("course:").unwrap_or(&normalized);
+    let id_of = |course: &Value| course.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+    if let Some(id) = courses.iter().filter_map(id_of).find(|id| id == id_query) {
+        return Ok(Some(id));
+    }
+    let field = |course: &Value, key: &str| render::normalize_name(course.get(key).and_then(Value::as_str).unwrap_or(""));
+    let teacher_is = |course: &Value| course.get("teachers").and_then(Value::as_array).is_some_and(|teachers| teachers.iter().any(|teacher| render::normalize_name(teacher.get("display_name").or_else(|| teacher.get("name")).and_then(Value::as_str).unwrap_or("")) == normalized));
+    let active_ids = courses.iter().filter_map(id_of).collect::<std::collections::BTreeSet<_>>();
+    let mut exact = courses.iter().filter(|course| field(course, "name") == normalized || field(course, "course_code") == normalized || teacher_is(course)).filter_map(id_of).collect::<std::collections::BTreeSet<_>>();
+    exact.extend(aliases.iter().filter(|(id, names)| active_ids.contains(id) && names.iter().any(|name| render::normalize_name(name) == normalized)).map(|(id, _)| id.clone()));
+    let matched = if exact.is_empty() { courses.iter().filter(|course| contains_phrase(&field(course, "name"), &normalized) || contains_phrase(&field(course, "course_code"), &normalized)).filter_map(id_of).collect() } else { exact };
+    match matched.len() {
+        1 => Ok(matched.into_iter().next()),
+        0 if normalized.starts_with("course:") => Ok(Some(id_query.to_string())),
+        0 => Err(AppError::NotFound(format!("course \"{value}\" is not one of your active courses. Active courses: {}", course_choices(courses, None)))),
+        count => Err(AppError::Ambiguous(format!("course \"{value}\" matches {count} courses: {}. Retry with one of these references as course=", course_choices(courses, Some(&matched))))),
+    }
+}
+/// True when every word of `needle` appears, in order and contiguously, as whole words of `haystack`.
+fn contains_phrase(haystack: &str, needle: &str) -> bool {
+    let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(ToOwned::to_owned).collect::<Vec<_>>();
+    let (haystack, needle) = (words(haystack), words(needle));
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle.as_slice())
+}
+/// Compact `"Name" (course:ID)` list for recovery messages; Canvas names are untrusted, so bound them.
+fn course_choices(courses: &[Value], only: Option<&std::collections::BTreeSet<String>>) -> String {
+    const MAX_CHOICES: usize = 12;
+    let choices = courses
+        .iter()
+        .filter_map(|course| {
+            let id = course.get("id").and_then(Value::as_str)?;
+            if only.is_some_and(|only| !only.contains(id)) {
+                return None;
+            }
+            let name = course.get("name").or_else(|| course.get("course_code")).and_then(Value::as_str).unwrap_or("Untitled course");
+            Some(format!("\"{}\" (course:{id})", render::compact_text(name, 80)))
+        })
+        .collect::<Vec<_>>();
+    match choices.len() {
+        0 => "none".to_string(),
+        count if count > MAX_CHOICES => format!("{}, and {} more", choices[..MAX_CHOICES].join(", "), count - MAX_CHOICES),
+        _ => choices.join(", "),
     }
 }
 fn durable_context_enabled(profile: &ActiveProfile) -> bool {
@@ -1876,6 +1912,21 @@ fn escape_html(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn course_scope_accepts_ids_partial_names_and_names_ambiguous_candidates() {
+        let courses = [json!({"id":"11","name":"AP Biology - Period 2","course_code":"BIO-AP"}), json!({"id":"12","name":"English 10","course_code":"ENG10"}), json!({"id":"13","name":"English Literature","course_code":"ENGLIT"}), json!({"id":"14","name":"Martial Arts","course_code":"PE"})];
+        let aliases = vec![("12".to_string(), vec!["2nd period".to_string()])];
+        assert_eq!(match_course_scope("11", &courses, &[]).unwrap(), Some("11".into()));
+        assert_eq!(match_course_scope("course:12", &courses, &[]).unwrap(), Some("12".into()));
+        assert_eq!(match_course_scope("Biology", &courses, &[]).unwrap(), Some("11".into()));
+        assert_eq!(match_course_scope("eng10", &courses, &[]).unwrap(), Some("12".into()));
+        assert_eq!(match_course_scope("2nd  Period", &courses, &aliases).unwrap(), Some("12".into()));
+        let ambiguous = match_course_scope("English", &courses, &[]).unwrap_err().to_string();
+        assert!(ambiguous.contains("course:12") && ambiguous.contains("course:13") && !ambiguous.contains("course:11"), "{ambiguous}");
+        let missing = match_course_scope("Art", &courses, &[]).unwrap_err().to_string();
+        assert!(matches!(match_course_scope("Art", &courses, &[]), Err(AppError::NotFound(_))) && missing.contains("Martial Arts"), "whole words only: {missing}");
+        assert_eq!(match_course_scope("course:99", &courses, &[]).unwrap(), Some("99".into()), "explicit references to inactive courses still pass through");
+    }
     #[test]
     fn module_item_kind_filter_is_exact() {
         assert!(kind_matches(&json!({"kind":"module-item"}), &["module-item".to_string()]));
