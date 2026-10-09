@@ -45,9 +45,9 @@ canvas auth status
 
 Then ask Codex for a small read-only check, such as “what is due today?” A saved profile proves only local credential setup; the live Canvas result is the separate connectivity check.
 
-## Hosted ChatGPT Work
+## Hosted MCP (Claude, ChatGPT, Cursor, VS Code)
 
-The hosted path is separate from the local command. On a trusted machine, use `scripts/deploy-vercel.sh` (or the same steps from WSL/Git Bash on Windows), keep the deployment private, and add its `/mcp` URL to ChatGPT Work with OAuth. Canvas credentials are entered only on the masked Connect page and are stored encrypted per user.
+The hosted path is separate from the local command. On a trusted machine, use `scripts/deploy-vercel.sh` (or the same steps from WSL/Git Bash on Windows), keep the deployment private, and add its `/mcp` URL to your MCP client as a remote server with OAuth. Canvas credentials are entered only on the masked Connect page and are stored encrypted per user.
 
 ## Windows support
 

@@ -98,6 +98,6 @@ server_url="${public_base_url}/mcp"
 "$root/scripts/check-hosted.sh" "$deployment_url"
 
 echo
-echo "Deployment verified. ChatGPT requests each user's Canvas credentials during Connect."
+echo "Deployment verified. Each user enters their Canvas credentials on the Connect page during OAuth."
 echo "Server URL: $server_url"
-echo "ChatGPT Work authentication choice: OAuth"
+echo "Add it to Claude, ChatGPT, Cursor, or VS Code as a remote MCP server with OAuth."

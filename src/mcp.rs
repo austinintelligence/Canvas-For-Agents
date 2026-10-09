@@ -135,18 +135,33 @@ pub(crate) fn tool_result(tool: &str, arguments: &Value, value: Result<crate::mo
             result
         }
         Err(error) => {
-            let message = error.to_string();
-            let mut result = CallToolResult::error(vec![ContentBlock::text(message.clone())]);
             let classified = classify_error(&error, tool, arguments);
-            let info = ErrorInfo { code: classified.code, retryable: classified.retryable, message };
-            let mut envelope = OperationEnvelope::error(classified.status, info, classified.scope, classified.next_action);
-            if let Some(report) = error.report() {
-                envelope.data = report.clone();
-            }
-            result.structured_content = Some(envelope_value(envelope));
-            result
+            error_result(error.to_string(), classified, error.report().cloned())
         }
     }
+}
+/// A tool call that ran out of the hosted request budget, as an ordinary `canvas.agent.v2` error
+/// result instead of a platform-level gateway timeout page.
+pub(crate) fn timeout_result(tool: &str) -> CallToolResult {
+    error_result("Canvas did not finish before the hosted request time limit.".to_string(), classify_timeout(tool), None)
+}
+fn error_result(message: String, classified: ClassifiedError, report: Option<Value>) -> CallToolResult {
+    let mut result = CallToolResult::error(vec![ContentBlock::text(message.clone())]);
+    let info = ErrorInfo { code: classified.code, retryable: classified.retryable, message };
+    let mut envelope = OperationEnvelope::error(classified.status, info, classified.scope, classified.next_action);
+    if let Some(report) = report {
+        envelope.data = report;
+    }
+    result.structured_content = Some(envelope_value(envelope));
+    result
+}
+/// Reads and previews are safe to repeat after a timeout. A commit that timed out may already have
+/// reached Canvas, so it is uncertain and never retryable (only PlanBusy is, and that is not a timeout).
+fn classify_timeout(tool: &str) -> ClassifiedError {
+    if tool == "school_commit" {
+        return ClassifiedError { status: OutcomeStatus::Unknown, code: "timeout", scope: "canvas", retryable: false, next_action: Some(NextAction::call_tool("school", None, "The commit ran out of time, so Canvas may or may not have applied it. Read the target's current state before doing anything else; never commit or re-prepare this plan blindly.")) };
+    }
+    ClassifiedError { status: OutcomeStatus::Blocked, code: "timeout", scope: "network", retryable: true, next_action: Some(NextAction::wait("Canvas did not finish in time. Retry once; if the request was broad, narrow it with course=, a smaller limit, or depth=0.")) }
 }
 struct ClassifiedError {
     status: OutcomeStatus,
@@ -389,6 +404,26 @@ mod tests {
             assert_eq!(classified.next_action.and_then(|action| action.tool), Some("school"), "{error} should send the agent to read state first");
         }
         assert!(classify_error(&AppError::PlanBusy, "school_commit", &commit).retryable);
+    }
+    #[test]
+    fn timeouts_are_retryable_reads_but_uncertain_commits() {
+        for tool in ["school", "school_prepare"] {
+            let classified = classify_timeout(tool);
+            assert_eq!((classified.status, classified.code, classified.retryable), (OutcomeStatus::Blocked, "timeout", true), "{tool}");
+            assert_eq!(classified.next_action.map(|action| action.kind), Some(crate::model::NextActionKind::Wait));
+        }
+        let commit = classify_timeout("school_commit");
+        assert_eq!((commit.status, commit.code, commit.retryable), (OutcomeStatus::Unknown, "timeout", false));
+        let action = commit.next_action.expect("read-first recovery");
+        assert_eq!((action.kind, action.tool), (crate::model::NextActionKind::CallTool, Some("school")));
+        let result = timeout_result("school_commit");
+        assert_eq!(result.is_error, Some(true));
+        let envelope = result.structured_content.expect("structured envelope");
+        assert_eq!(envelope["schema_version"], "canvas.agent.v2");
+        assert_eq!(envelope["status"], "unknown");
+        assert_eq!(envelope["error"]["code"], "timeout");
+        assert_eq!(envelope["error"]["retryable"], false);
+        assert_eq!(envelope["next_action"]["tool"], "school");
     }
     #[test]
     fn error_envelope_serializes_error_block_and_next_action() {

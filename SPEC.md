@@ -39,11 +39,11 @@ Routing is deterministic metadata. The plugin never invokes a model, opens a bro
 
 ## Authentication and network boundary
 
-The credential contract is `{ base_url, access_token }` using the student's personal Canvas token where allowed. Local adapters use the OS credential vault or an explicit private environment. Hosted Connect validates credentials against Canvas and stores encrypted tenant-scoped ciphertext. ChatGPT receives opaque app access/refresh tokens, never Canvas credentials.
+The credential contract is `{ base_url, access_token }` using the student's personal Canvas token where allowed. Local adapters use the OS credential vault or an explicit private environment. Hosted Connect validates credentials against Canvas and stores encrypted tenant-scoped ciphertext. The MCP client receives opaque app access/refresh tokens, never Canvas credentials.
 
 Hosted Canvas origins are HTTPS-only, resolve to public addresses, and are DNS-pinned. Redirects are manually bounded. Canvas bearer authorization is same-origin only and stripped from external transfer hops. Local explicitly configured self-hosted Canvas may use a private origin; hosted input may not.
 
-Hosted OAuth uses discovery, CIMD, authorization code with PKCE, issuer identification, exact ChatGPT redirect allowlisting, resource binding, rotating refresh grants, and revocation. Password scraping, cookie import, shared Canvas tokens, and Canvas OAuth impersonation do not exist.
+Hosted OAuth serves any standards-compliant MCP client: protected-resource and authorization-server discovery, Client ID Metadata Documents (fetched only through a DNS-pinned public HTTPS client) or RFC 7591 registration of public clients, authorization code with mandatory PKCE S256, issuer identification, exact redirect matching (loopback port-agnostic per RFC 8252), resource binding, rotating refresh grants, and revocation. The Connect page names the requesting client and where the browser returns, and bounds credential attempts per flow. Password scraping, cookie import, shared Canvas tokens, and Canvas OAuth impersonation do not exist.
 
 ## Truth model
 

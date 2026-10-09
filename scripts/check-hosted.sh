@@ -20,6 +20,10 @@ case "$authorization" in
   *'"authorization_response_iss_parameter_supported":true'*'"S256"'*) ;;
   *) echo "OAuth authorization metadata is missing issuer identification or PKCE." >&2; exit 1 ;;
 esac
+case "$authorization" in
+  *'"registration_endpoint"'*) ;;
+  *) echo "OAuth authorization metadata does not advertise dynamic client registration." >&2; exit 1 ;;
+esac
 
 status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
   "$base_url/mcp")

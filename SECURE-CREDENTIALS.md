@@ -6,6 +6,6 @@ Use one of these supported paths instead:
 
 - Local macOS, Linux, or Windows: run `canvas auth setup` and enter the Canvas URL and token in the loopback-only page. The token is stored in the OS credential vault. Windows uses Credential Manager; macOS uses Keychain.
 - Local non-interactive setup: provide `CANVAS_BASE_URL` and `CANVAS_ACCESS_TOKEN` only in the private process environment. Do not save that environment or paste it into chat.
-- Hosted ChatGPT Work: enter the Canvas URL and masked token on the private Connect page. The hosted service validates it and stores encrypted tenant-scoped credentials.
+- Hosted MCP (Claude, ChatGPT, and other OAuth clients): enter the Canvas URL and masked token on the private Connect page. The hosted service validates it and stores encrypted tenant-scoped credentials.
 
 To move a setup to another computer, create a fresh token there and revoke the old one in Canvas. Do not copy a token archive between machines. If a token may have been exposed, revoke it immediately and create a replacement.

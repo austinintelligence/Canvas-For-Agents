@@ -76,7 +76,11 @@ Canvas upload is a three-step protocol. The final redirect or `Location` value m
 
 ## Hosted OAuth lifecycle
 
+Clients are identified by the allowlisted ChatGPT metadata document, a Client ID Metadata Document fetched through a DNS-pinned public HTTPS client (64 KiB cap, no redirects), or an encrypted RFC 7591 public-client registration (rate-limited, 90-day sliding TTL). Redirects must match exactly, except that loopback redirects ignore the port; errors are redirected only after that match. The Connect page shows the client name, its provenance, and the return destination, and a flow allows five credential attempts.
+
 Access and refresh tokens are opaque server-side records bound to a grant, client, resource, and encrypted Canvas session. Refresh is single-use. Claim, sibling replacement, used-refresh marker, grant TTL, and revocation are coordinated atomically in Redis. Concurrent reuse or revocation invalidates the whole grant; post-claim uncertainty revokes conservatively. Legacy unbound sessions require reconnect instead of being silently promoted.
+
+`/mcp` answers `401 invalid_token` only for tokens that can never work again and `503 Retry-After` for store outages, so clients keep tokens through an outage. A tool call that exhausts the 50-second request budget returns a typed `timeout` result (a timed-out commit is uncertain and never retryable). When Canvas rejects the stored Canvas token and `/users/self` confirms it, the grant is revoked and the client is challenged to re-run Connect.
 
 ## Platform edges
 

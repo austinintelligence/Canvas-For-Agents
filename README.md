@@ -1,6 +1,6 @@
 # Canvas for Agents
 
-Canvas for Agents gives Codex, ChatGPT Work, and compatible MCP clients one compact, evidence-aware Canvas capability:
+Canvas for Agents gives Codex, Claude, ChatGPT, Cursor, VS Code, and other MCP clients one compact, evidence-aware Canvas capability:
 
 ```text
 school skills → 3 typed MCP tools → shared Rust core → Canvas REST
@@ -30,7 +30,7 @@ canvas auth login --url https://your-school.instructure.com
 canvas auth setup
 ```
 
-Hosted ChatGPT connections use the deployment's password-masked Connect form. The server validates the token against Canvas and stores encrypted, tenant-scoped credentials. Hosted MCP OAuth protects the app session; it does not replace Canvas authentication.
+Hosted MCP connections (Claude, ChatGPT, Cursor, VS Code, and other OAuth-capable clients) use the deployment's password-masked Connect form. The server validates the token against Canvas and stores encrypted, tenant-scoped credentials. Hosted MCP OAuth protects the app session; it does not replace Canvas authentication.
 
 Never put a Canvas token in chat, source control, logs, URLs, or an archive. If the school disables personal tokens, this integration reports the limitation instead of scraping passwords or cookies.
 
@@ -84,9 +84,9 @@ canvas plan --op submit --target "Weekly reflection" --file ./reflection.pdf
 canvas commit p_...
 ```
 
-Local clients use `.mcp.json` over stdio. ChatGPT Work uses the Rust Vercel function at `/mcp`; both hosts share the same dispatcher and schemas. Hosted student context is request-local, while encrypted credentials, OAuth grants, approval plans, and Academic snapshots use tenant-scoped storage.
+Local clients use `.mcp.json` over stdio. Remote clients use the Rust Vercel function at `/mcp` (Streamable HTTP, JSON responses); both hosts share the same dispatcher and schemas. Hosted student context is request-local, while encrypted credentials, OAuth grants, approval plans, and Academic snapshots use tenant-scoped storage.
 
-For an authorized private deployment, run `./scripts/deploy-vercel.sh`, then create a ChatGPT app with the printed `/mcp` URL and OAuth authentication. The script preserves the encryption key, provisions Upstash when needed, deploys, and verifies the deployed URL. Production needs `PUBLIC_BASE_URL`, `CREDENTIAL_ENCRYPTION_KEY`, and either Vercel KV or Upstash Redis REST credentials; `CANVAS_DEFAULT_BASE_URL` is optional.
+For an authorized private deployment, run `./scripts/deploy-vercel.sh`, then add the printed `/mcp` URL as a custom connector or remote MCP server with OAuth in your client. Clients identify themselves with a Client ID Metadata Document (Claude, ChatGPT) or register dynamically at `/oauth/register` (Cursor, VS Code, MCP Inspector). The script preserves the encryption key, provisions Upstash when needed, deploys, and verifies the deployed URL. Production needs `PUBLIC_BASE_URL`, `CREDENTIAL_ENCRYPTION_KEY`, and either Vercel KV or Upstash Redis REST credentials; `CANVAS_DEFAULT_BASE_URL` is optional.
 
 Instructure's API policy effective August 12, 2025 restricts Canvas API use through MCP and other unapproved technology. Technical support is not permission wearing a fake mustache: public or multi-user release remains blocked until Instructure and the institution approve it.
 
