@@ -952,6 +952,9 @@ impl App {
         if task.coverage.instructions == EvidenceState::Unavailable {
             warnings.push("instructions: Canvas did not provide assignment instructions".into());
         }
+        if value.get("description_truncated").and_then(Value::as_bool) == Some(true) {
+            warnings.push(format!("instructions: truncated at 16,000 characters; read the full text with school(intent=\"raw\", path=\"{}\", select=[\"description\"])", resolved.endpoint));
+        }
         if task.route.mode == RouteMode::Unknown {
             warnings.push("deliverable: Canvas did not identify an assignment format".into());
         }

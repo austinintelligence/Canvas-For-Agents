@@ -87,10 +87,16 @@ pub fn related_links(html: &str) -> Vec<Value> {
                 return None;
             }
             let label = element.text().collect::<Vec<_>>().join(" ");
-            Some(serde_json::json!({
+            let mut link = serde_json::json!({
                 "label": scrub_string(&collapse_whitespace(&label)),
                 "url": scrub_string(href)
-            }))
+            });
+            // Canvas's editor stamps file and page links with an API endpoint. It carries no signature,
+            // so it survives redaction even when the visible href (with `verifier=`) does not.
+            if let Some(endpoint) = value.attr("data-api-endpoint").filter(|endpoint| Some(*endpoint) != Some(href)) {
+                link["api_endpoint"] = Value::String(scrub_string(endpoint));
+            }
+            Some(link)
         })
         .take(24)
         .collect()

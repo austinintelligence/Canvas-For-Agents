@@ -146,7 +146,11 @@ pub fn compile(value: &Value, resolved: &EntityRef, placement: Option<Vec<Value>
     let types = strings(object.and_then(|o| o.get("submission_types")));
     let extensions = strings(object.and_then(|o| o.get("allowed_extensions"))).into_iter().map(|value| value.trim_start_matches('.').to_ascii_lowercase()).collect::<Vec<_>>();
     let instructions = text(object.and_then(|o| o.get("description")));
-    let resources = object.and_then(|o| o.get("attachments")).and_then(Value::as_array).into_iter().flatten().map(resource).collect::<Vec<_>>();
+    let mut resources = object.and_then(|o| o.get("attachments")).and_then(Value::as_array).into_iter().flatten().map(resource).collect::<Vec<_>>();
+    // Canvas assignments have no attachments field; teachers link files in the instructions instead.
+    if resources.is_empty() {
+        resources = linked_files(object.and_then(|o| o.get("related_links")));
+    }
     let submission_evidence = if submission_has_evidence(submission) { EvidenceState::Included } else { EvidenceState::Unavailable };
     let integrity = if types.iter().any(|value| value == "online_quiz") || object.is_some_and(|object| object.get("is_quiz_assignment").and_then(Value::as_bool) == Some(true) || object.get("quiz_id").is_some_and(|value| !value.is_null())) { IntegrityMode::StudyHelpOnly } else { IntegrityMode::DraftOnly };
     let route = route(object, &types, &extensions, &resources, instructions.is_some(), integrity, resolved);
@@ -254,6 +258,31 @@ fn resource(value: &Value) -> TaskResource {
     let name = ["display_name", "filename", "name"].into_iter().find_map(|key| value.get(key).and_then(Value::as_str)).unwrap_or("Canvas attachment").to_string();
     TaskResource { reference: value.get("id").and_then(id).map(|id| format!("file:{id}")), name, media_type: value.get("content-type").or_else(|| value.get("content_type")).and_then(Value::as_str).map(str::to_string), bytes: value.get("size").and_then(Value::as_u64), source: "canvas_attachment" }
 }
+/// Canvas files linked from the instructions, as stable `file:<id>` references (never download URLs).
+fn linked_files(links: Option<&Value>) -> Vec<TaskResource> {
+    let mut seen = BTreeSet::new();
+    links
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|link| {
+            let id = ["api_endpoint", "url"].into_iter().filter_map(|key| link.get(key).and_then(Value::as_str)).find_map(file_id_from_link)?;
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            let name = link.get("label").and_then(Value::as_str).map(str::trim).filter(|label| !label.is_empty()).unwrap_or("Linked Canvas file").to_string();
+            let media_type = extension(&name).and_then(|extension| mime_guess::from_ext(&extension).first()).map(|mime| mime.essence_str().to_string());
+            Some(TaskResource { reference: Some(format!("file:{id}")), name, media_type, bytes: None, source: "instruction_link" })
+        })
+        .collect()
+}
+/// The numeric file ID in `/files/<id>` or `/api/v1/files/<id>` style links.
+fn file_id_from_link(link: &str) -> Option<String> {
+    let path = link.split(['?', '#']).next().unwrap_or(link);
+    let mut segments = path.split('/');
+    segments.by_ref().find(|segment| *segment == "files")?;
+    segments.next().filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).map(str::to_string)
+}
 fn mode_for_extension(extension: String) -> RouteMode {
     match extension.as_str() {
         "pdf" => RouteMode::FillPdf,
@@ -289,6 +318,18 @@ fn id(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn files_linked_in_instructions_become_stable_resources() {
+        let html = r#"<p>Fill in the <a href="/courses/1/files/77/download?verifier=secret" data-api-endpoint="/api/v1/courses/1/files/77">Lab worksheet.pdf</a> and read <a href="https://example.com/article">this</a>.</p>"#;
+        let value = crate::render::normalize_value(serde_json::json!({"id":"5","name":"Lab","description":html,"submission_types":["online_upload"]}));
+        assert!(!value.to_string().contains("verifier=secret"));
+        let resolved = EntityRef { kind: "assignment".into(), id: "5".into(), course_id: Some("1".into()), title: "Lab".into(), endpoint: "/api/v1/courses/1/assignments/5".into() };
+        let task = compile(&value, &resolved, None);
+        assert_eq!(task.resources.len(), 1);
+        assert_eq!(task.resources[0].reference.as_deref(), Some("file:77"));
+        assert_eq!(task.resources[0].media_type.as_deref(), Some("application/pdf"));
+        assert_eq!(task.route.mode, RouteMode::FillPdf, "a linked worksheet now drives the deliverable route");
+    }
     use serde_json::json;
     fn target() -> EntityRef {
         EntityRef { kind: "assignment".into(), id: "2".into(), course_id: Some("1".into()), title: "fallback".into(), endpoint: "/api/v1/courses/1/assignments/2".into() }

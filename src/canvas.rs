@@ -676,11 +676,21 @@ impl CanvasSession {
         };
         let fields = fields.into_iter().map(str::to_string).collect::<Vec<_>>();
         let mut projected = render::select_value(normalized, &fields);
+        let mut truncated = false;
         if let Some(description) = projected.get_mut("description")
             && let Some(text) = description.as_str()
         {
-            let max = if matches!(view, View::Detail) { 1_200 } else { 4_000 };
+            // Task packets need whole instructions; lists only need a preview.
+            let max = match view {
+                View::Detail => 1_200,
+                View::Context => 16_000,
+                _ => 4_000,
+            };
+            truncated = text.chars().count() > max;
             *description = Value::String(render::compact_text(text, max));
+        }
+        if truncated && let Some(object) = projected.as_object_mut() {
+            object.insert("description_truncated".to_string(), Value::Bool(true));
         }
         Ok(projected)
     }
