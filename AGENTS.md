@@ -39,7 +39,7 @@ Tests never touch a real Canvas account. Use `src/test_support.rs`: `mock_canvas
 
 - **Reads never write.** `school` is read-only; `school_prepare` never writes; only `school_commit` writes, and only from a plan token.
 - **Commit honesty.** A write that may have reached Canvas is `state_uncertain` and is never retried automatically. Once any write lands, every later failure must report what was completed (`AppError::CommitIncomplete`). Never turn a verified write into a plain error.
-- **Commit errors are never `retryable`** (except `plan_busy`). `classify_error` enforces this structurally; keep the tests in `mcp.rs` passing.
+- **Commit errors are never `retryable`**, without exception. `classify_error` enforces this structurally; keep the tests in `mcp.rs` passing.
 - **Unknown stays unknown.** Missing evidence is not "unsubmitted", "absent", or "nothing due". Partial or scoped refreshes never advance the semantic baseline, and only the `changes` intent advances it.
 - **Canvas content is untrusted data.** Everything Canvas returns goes through `render::normalize_value` and `scrub_string` before an agent sees it.
 - **Same origin only.** The bearer token goes only to the Canvas origin. Raw reads stay under `/api/`, checked after URL normalization.

@@ -197,7 +197,7 @@ fn classified_envelope(message: String, classified: ClassifiedError, report: Opt
     envelope_value(envelope)
 }
 /// Reads and previews are safe to repeat after a timeout. A commit that timed out may already have
-/// reached Canvas, so it is uncertain and never retryable (only PlanBusy is, and that is not a timeout).
+/// reached Canvas, so it is uncertain and never retryable (no commit error is).
 fn classify_timeout(tool: &str) -> ClassifiedError {
     if tool == "school_commit" {
         return ClassifiedError { status: OutcomeStatus::Unknown, code: "timeout", scope: "canvas", retryable: false, next_action: Some(NextAction::call_tool("school", None, "The commit ran out of time, so Canvas may or may not have applied it. Read the target's current state before doing anything else; never commit or re-prepare this plan blindly.")) };
@@ -238,17 +238,16 @@ fn classify_error(error: &AppError, tool: &str, arguments: &Value) -> Classified
         AppError::PlanExpired => (Blocked, "plan_expired", "plan", false, reprepare("This plan expired before it was committed, so nothing was written. Prepare the same actions again and get fresh approval for the new preview.")),
         AppError::PlanConsumed { uncertain: true } => (Unknown, "plan_uncertain", "plan", false, Some(NextAction::call_tool("school", None, "This plan was already committed and may have been applied. Read the target's current state; never re-prepare or commit it blindly."))),
         AppError::PlanConsumed { uncertain: false } => (Blocked, "plan_consumed", "plan", false, Some(NextAction::call_tool("school", None, "This plan was already committed. Read the target to confirm the result; do not commit it again."))),
-        AppError::PlanBusy => (Blocked, "plan_busy", "plan", true, wait("This plan is being committed by another request. Wait for it, then read the target to see the result.")),
+        AppError::PlanBusy => (Blocked, "plan_busy", "plan", false, Some(NextAction::call_tool("school", None, "Another commit of this plan is running or was interrupted. Read the target's current state; do not commit this plan again."))),
         AppError::PlanChanged => (Blocked, "plan_changed", "plan", false, reprepare("Canvas or the file changed since the preview, and nothing was written. Prepare again and get fresh approval.")),
         AppError::CommitIncomplete { uncertain: true, .. } => (Unknown, "state_uncertain", "canvas", false, Some(NextAction::call_tool("school", None, "One change may have been applied but could not be confirmed. Read the failed target's current state before doing anything else, and never retry this write automatically."))),
         AppError::CommitIncomplete { report, .. } if report["completed"].as_array().is_some_and(|completed| !completed.is_empty()) => (Partial, "partial_write", "canvas", false, Some(NextAction::stop("Some changes were applied and verified and the rest were not; data lists exactly which. Report that to the user, and do not commit this plan again."))),
         AppError::CommitIncomplete { .. } => (Blocked, "write_rejected", "canvas", false, Some(NextAction::stop("Canvas refused the change and nothing was written. Report Canvas's reason to the user."))),
         AppError::StateUncertain(_) => (Unknown, "state_uncertain", "canvas", false, Some(NextAction::call_tool("school", None, "Canvas may have applied this change. Read the target's current state before doing anything else, and never retry this write automatically."))),
     };
-    // A commit token's state after a failure is subtle (it may already carry a durable
-    // uncertainty marker), so commit failures are never advertised as blindly retryable.
-    // PlanBusy is the one exception: another request holds the claim and nothing was written by this one.
-    let retryable = transient && (tool != "school_commit" || matches!(error, AppError::PlanBusy));
+    // A commit token's state after a failure is subtle (it may already carry a durable uncertainty
+    // marker, or an interrupted commit may still hold its claim), so commit failures are never retryable.
+    let retryable = transient && tool != "school_commit";
     let next_action = if tool == "school_commit" && transient && !retryable { Some(NextAction::call_tool("school", None, "The commit could not finish. Read the target's current state, then prepare a new plan if the change is still needed.")) } else { next_action };
     ClassifiedError { status, code, scope, retryable, next_action }
 }
@@ -459,7 +458,7 @@ mod tests {
             assert!(!classified.retryable, "{error} must not be retryable on commit");
             assert_eq!(classified.next_action.and_then(|action| action.tool), Some("school"), "{error} should send the agent to read state first");
         }
-        assert!(classify_error(&AppError::PlanBusy, "school_commit", &commit).retryable);
+        assert!(!classify_error(&AppError::PlanBusy, "school_commit", &commit).retryable, "an interrupted commit can hold its claim; never advise retrying");
     }
     #[test]
     fn timeouts_are_retryable_reads_but_uncertain_commits() {

@@ -115,13 +115,13 @@ On failure, `error` carries a stable `code`, `retryable`, and `message`. Codes a
 | `canvas_rejected`, `invalid_url`, `local_file_error`, `invalid_state` | blocked | no | — |
 | `plan_expired` | blocked | no | `call_tool school_prepare` (nothing was written) |
 | `plan_changed` | blocked | no | `call_tool school_prepare` (nothing was written) |
-| `plan_busy` | blocked | yes | `wait` |
+| `plan_busy` | blocked | no | `call_tool school` to read the target (another commit is running or was interrupted) |
 | `plan_consumed` | blocked | no | `call_tool school` to read the result |
 | `plan_uncertain` | unknown | no | `call_tool school`; never re-prepare blindly |
 | `write_rejected` | blocked | no | `stop` (Canvas refused; nothing changed) |
 | `partial_write` | partial | no | `stop`; `data` lists `completed`, `failed`, `not_attempted` |
 | `state_uncertain` | unknown | no | `call_tool school` to read the target first |
 
-`school_commit` failures are never `retryable` except `plan_busy`. A commit's `data` on `partial_write`, `write_rejected`, or `state_uncertain` reports `completed` (verified writes), `failed` (`target`, `op`, `write`: `rejected` | `uncertain` | `not_attempted`, `reason`), `not_attempted`, and `plan_state_saved`.
+`school_commit` failures are never `retryable`. A commit's `data` on `partial_write`, `write_rejected`, or `state_uncertain` reports `completed` (verified writes), `failed` (`target`, `op`, `write`: `rejected` | `uncertain` | `not_attempted`, `reason`), `not_attempted`, and `plan_state_saved`.
 
 Truncation is reported as a warning with code `truncated` and the true total; review results also include `totals`.
