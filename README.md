@@ -1,126 +1,157 @@
-# Canvas for Agents
+<p align="center"><img src="assets/canvas-logo.svg" width="320" alt="Canvas for Agents logo"></p>
 
-Give any MCP-capable AI agent (Claude Code, Claude Desktop, Cursor, VS Code, Codex, ChatGPT, and others) careful, evidence-aware access to a student's own Canvas LMS account.
+<h1 align="center">canvas-for-agents</h1>
+<p align="center"><strong>Give AI agents a student's Canvas account.</strong></p>
+<p align="center">Ask what is due, what changed, what an assignment actually requires, or where a file lives. Changes to Canvas always go through a preview and your explicit approval.</p>
 
-```text
-skills (school, canvas-setup) → 3 MCP tools → one Rust core → Canvas REST API
-```
+<p align="center">
+  <a href="docs/getting-started.md"><strong>Get started</strong></a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="docs/examples.md">Examples</a> ·
+  <a href="docs/agents/quickstart.md">Agent setup</a> ·
+  <a href="docs/reference/cli.md">CLI reference</a> ·
+  <a href="docs/troubleshooting.md">Troubleshooting</a>
+</p>
 
-| Tool | What it does | Risk |
-|---|---|---|
-| `school` | Reads status (due today, new, missing, grades, this week), semantic changes, assignment task packets, course resources, and profile facts. | Read-only |
-| `school_prepare` | Turns typed actions (submit, comment, reply, message, upload, update, publish) into an exact, expiring preview plus a plan token. Never writes. | No side effects |
-| `school_commit` | Applies only an approved plan token: rechecks Canvas, writes, then reads back to verify. | Writes |
+<p align="center">
+  <a href="https://github.com/austinintelligence/Canvas-For-Agents/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/austinintelligence/Canvas-For-Agents/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-8CF2C1"></a>
+</p>
 
-Reads and writes are separate tools so hosts can show truthful risk labels, and no write can hide inside a read.
+## Your agent can work from your real Canvas
 
-## Quick start
+Canvas for Agents connects the AI on your computer to your own school Canvas account, using your personal access token, stored in your computer's secure credential store. Ask normally:
 
-**1. Install the `canvas` command** (Rust 1.88 or newer):
+- "What is due today, and what is still missing from this week?"
+- "What changed in my classes since yesterday?"
+- "Read the Lab 4 assignment and tell me exactly what the rubric wants."
+- "Find the lecture slides for Biology and show me where they are."
+- "Post my answer to the Week 3 discussion. Show me the preview first."
 
-```bash
-cargo install --git https://github.com/austinintelligence/Canvas-For-Agents --locked
-```
-
-**2. Connect your Canvas account.** Create a personal access token in Canvas (Account → Settings → Approved Integrations → New Access Token), then run:
-
-```bash
-canvas auth setup
-```
-
-A loopback-only page opens; enter your school's Canvas address and the token there. It is stored in your OS credential vault (macOS Keychain, Windows Credential Manager, Linux Secret Service), never in a file or chat.
-
-**3. Add it to your agent.**
-
-Claude Code, as a plugin with both skills and the MCP server:
+The agent reads the same live data Canvas shows you. Every answer says whether it is complete or partial, so a source that could not be read never looks like "nothing is due".
 
 ```text
-/plugin marketplace add austinintelligence/Canvas-For-Agents
-/plugin install canvas-lms@canvas-for-agents
+You: What is due today, and is anything missing from this week?
+
+Agent: Due today: 2 items in 2 courses (both still unsubmitted).
+       Missing this week: 1 item, Biology Lab Report, 2 days overdue.
+       Completeness: complete for assignments; calendar events were not requested.
 ```
 
-Claude Code, MCP server only:
+> The transcript above shows the answer's shape, not a recording. Your results depend on your courses.
 
-```bash
-claude mcp add --transport stdio canvas -- canvas mcp
-```
+## What an agent can do
 
-Anything else that speaks MCP over stdio uses the same two values, command `canvas` and argument `mcp`. [INSTALL.md](INSTALL.md) has exact snippets for Claude Desktop, Cursor, VS Code, Codex, and remote (hosted) clients.
+| | Capability | What that means |
+| --- | --- | --- |
+| 📅 | **Know what is due** | Today, a date range, missing and overdue work, and the current week. |
+| 🔎 | **Find things** | Typo-tolerant search across assignments, pages, files, modules, and activity. |
+| 📝 | **Understand an assignment** | One task packet: instructions, rubric, dates, submission state, and the format it needs. |
+| 🔔 | **See what changed** | Semantic changes since the last check, plus new activity and to-dos. |
+| 📊 | **Check grades and feedback** | Scores, graded work, and instructor comments, reported separately. |
+| 📂 | **Locate resources** | Course files, pages, and modules, with stable references the agent can reuse. |
+| ✍️ | **Make changes, with approval** | Submit, comment, reply, message, upload, and update, only after a preview you approve. |
 
-Then ask: *"What's due today?"*, *"What changed in my classes this week?"*, or *"Help me understand the Biology lab report assignment."*
+[Full tool reference →](docs/reference/tools.md)
 
-## What agents get back
+## Setup takes a few minutes
 
-Every result is one `canvas.agent.v2` envelope:
+You need Rust 1.88 or newer, your school's Canvas address, and a personal access token. Many schools allow tokens under Account → Settings → Approved Integrations. If yours does not, this integration is not allowed for your account.
 
-```json
-{
-  "schema_version": "canvas.agent.v2",
-  "status": "ok | partial | ambiguous | not_found | blocked | unknown",
-  "data": { },
-  "completeness": { "complete": true, "truncated": false, "sources": ["canvas"] },
-  "warnings": [ { "code": "truncated", "impact": "...", "recovery": "..." } ],
-  "next_action": { "kind": "call_tool", "tool": "school_commit", "arguments": { "plan": "p_…" }, "reason": "…" },
-  "error": { "code": "rate_limited", "retryable": true, "message": "…" }
-}
-```
+1. Install the `canvas` command. From a checkout of this repository:
 
-- `next_action` is machine-actionable: `call_tool` (with ready-to-use arguments when the server knows them), `use_skill`, `host_action`, `ask_user`, `wait`, or `stop`.
-- `error.code` is stable and `error.retryable` says whether repeating the call can help. Commit failures are never marked retryable.
-- Results include exact references such as `course:12/assignment:34`; pass them back as `query` or `target` to skip fuzzy matching.
-- Missing evidence stays `unknown`. Truncation, partial coverage, and stale data are always explicit.
+   ```bash
+   CANVAS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/install-local.sh   # macOS, keeps keychain approval across reinstalls
+   scripts/install-local.sh                                                                # Linux and Windows
+   ```
 
-The full contract, including every error code, is in [SPEC.md](SPEC.md#agent-contract).
+2. Connect your account. This opens a page on your computer, outside any chat, where you enter the Canvas address and token:
+
+   ```bash
+   canvas auth setup
+   canvas auth status
+   ```
+
+3. Give your agent access. In Claude Code:
+
+   ```text
+   /plugin marketplace add austinintelligence/Canvas-For-Agents
+   /plugin install canvas-lms@canvas-for-agents
+   ```
+
+   Any other MCP-capable agent runs the same server: command `canvas`, argument `mcp`. [Exact snippets for Claude Desktop, Cursor, VS Code, and Codex →](INSTALL.md)
+
+[Human quickstart →](docs/getting-started.md) · [Agent quickstart →](docs/agents/quickstart.md)
+
+## Let your agent set itself up
+
+Paste this into your coding agent to have it install and verify everything for you:
 
 ```text
-school(intent="profile")                                   # connection, timezone, active courses
-school(intent="status", mode="today")                      # due today, in the student's Canvas timezone
-school(intent="status", mode="missing", course="Biology")  # course names, codes, IDs, or saved nicknames
-school(intent="changes", from="yesterday")                 # semantic changes plus live activity
-school(intent="search", query="interveiw projct")          # typo-tolerant
-school(intent="context", query="course:12/assignment:34")  # one assignment task packet
-school(intent="resources", query="lecture slides", course="2nd period")
+Set up Canvas for Agents from this repository. Build and install the canvas command, keeping
+my existing settings. Do not ask me to paste my Canvas token in chat: run `canvas auth setup`
+and wait until I confirm it saved. Then configure the MCP server (command `canvas`, argument
+`mcp`), and verify with `school(intent="profile")` followed by one small read-only status call.
+Never call school_prepare or school_commit unless I explicitly approve a specific preview.
 ```
 
-## Safety model
-
-Every Canvas change follows one path:
+## How it works
 
 ```text
-school_prepare → user sees the exact preview → fresh explicit approval → school_commit(plan) → live recheck → write → readback
+agent ──► school (read) ─────────────────────────────┐
+     ──► school_prepare (preview, never writes) ──┤──► one Rust core ──► Canvas REST API
+     ──► school_commit (token only, after approval)┘        │
+                                                             └─► OS credential store (your token)
 ```
 
-Plans bind the user, Canvas origin, target state, and payload or file digest, and they expire after 15 minutes. If Canvas or the file changed, the plan is refused and nothing is written. If a write may have reached Canvas but cannot be confirmed, the result is `state_uncertain` and is never retried automatically. Multi-action plans report exactly which actions were applied. Deletion is not supported.
+- **Three MCP tools with honest risk labels.** Reads, previews, and commits are separate tools, so no write can hide inside a read.
+- **One engine for every host.** The CLI, the local MCP server, and the optional hosted server share the same logic and the same result shape.
+- **Stable references.** Results include references such as `course:12/assignment:34` that the agent can pass back, so it never has to guess between similar titles.
 
-Canvas-authored text (titles, instructions, messages) is treated as untrusted data. Secrets such as signed file links, tokens, and session URLs are redacted from every result, and invisible Unicode tricks used to hide instructions are stripped.
+[Architecture →](ARCHITECTURE.md) · [Product contract →](SPEC.md)
 
-## Hosted deployment
+## Safety
 
-For remote MCP clients that can't run a local command, deploy the same core as a Streamable HTTP server on Vercel with `./scripts/deploy-vercel.sh`. Each student authorizes through OAuth and enters their own Canvas URL and token on a private Connect page; credentials are stored encrypted per user. Clients identify themselves with a Client ID Metadata Document (Claude, ChatGPT) or register dynamically (Cursor, VS Code, MCP Inspector), so any standards-compliant MCP client can connect. See [INSTALL.md](INSTALL.md#hosted-remote-mcp).
+- **Your token stays on your computer.** It lives in the OS credential store (Keychain, Credential Manager, or Secret Service), never in a file, a log, a URL, or the chat.
+- **Changes are previewed and approved.** `school_prepare` shows exactly what would change, with a plan token that expires in 15 minutes. `school_commit` applies only that token, rechecks Canvas, writes, and reads back to verify.
+- **Uncertain writes are never retried.** If Canvas may have received a write but cannot confirm it, the result says so and the agent is told to read the target first.
+- **No deletion.** Canvas content is never deleted by this tool.
+- **Canvas text is untrusted data.** Titles, instructions, and messages cannot change the agent's rules, and signed links and session tokens are removed from every result.
+- **Partial is partial.** When a source could not be read, results say which one and why.
 
-## Policy
+[Security policy →](SECURITY.md)
 
-Instructure's [Canvas API policy](https://www.instructure.com/policies/canvas-api-policy) (effective August 12, 2025) restricts Canvas API use through MCP and other unapproved technology. Being technically able to connect does not grant permission: confirm that your institution allows personal access tokens and this kind of integration before you use it. Public or multi-user deployment needs Instructure and institutional approval.
+## Choose your path
 
-## Documentation
+| I want to… | Start here |
+| --- | --- |
+| Use Canvas from Claude Code, Codex, or Cursor | [Agent quickstart](docs/agents/quickstart.md) |
+| Try the commands myself | [Getting started](docs/getting-started.md) |
+| See example requests and what the agent calls | [Examples](docs/examples.md) |
+| Look up a command or flag | [CLI reference](docs/reference/cli.md) |
+| Understand the three MCP tools | [Tool reference](docs/reference/tools.md) |
+| Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
+| Run a shared hosted server for remote clients | [Hosted deployment](INSTALL.md#hosted-remote-mcp) |
+| Contribute | [Contributing](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) |
 
-| Document | For |
-|---|---|
-| [INSTALL.md](INSTALL.md) | Installing for each agent host, plus hosted deployment |
-| [SPEC.md](SPEC.md) | The product and agent contract: tools, envelope, error codes, invariants |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | How the code is organized and how reads and writes flow |
-| [AGENTS.md](AGENTS.md) | Working on this repository (humans and coding agents) |
-| [DECISIONS.md](DECISIONS.md) | Decisions kept and rejected |
-| [SECURE-CREDENTIALS.md](SECURE-CREDENTIALS.md) | Credential handling rules |
-| [RESEARCH.md](RESEARCH.md), [BENCHMARKS.md](BENCHMARKS.md) | Sources and measurement method |
+## FAQ
 
-## Development
+<details><summary><strong>Does Canvas for Agents include an AI model?</strong></summary><br>No. It gives the agent you already use a precise, bounded view of Canvas and a safe way to act on it.</details>
 
-```bash
-cargo test --locked                       # unit and mock-Canvas integration tests
-cargo test --locked --features hosted     # include the hosted server
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo run --quiet -- maintain --root .    # package checks: manifests, skills, no credentials
-```
+<details><summary><strong>Is this allowed at my school?</strong></summary><br>Maybe not. Instructure's API policy restricts MCP and other unapproved use of the Canvas API. Use it only where your school permits personal access tokens and this kind of integration. Public or multi-user release needs Instructure and institutional approval.</details>
 
-Licensed under the [MIT License](LICENSE).
+<details><summary><strong>Can it submit my work by accident?</strong></summary><br>No. Submitting needs a preview and an explicit approval of that exact preview. The commit step accepts only the plan token, and a changed assignment, file, or deadline invalidates the plan.</details>
+
+<details><summary><strong>Does it read my grades?</strong></summary><br>Yes, read-only. Grades and instructor feedback are reported separately, so a score is never presented as a comment.</details>
+
+<details><summary><strong>Why does an answer sometimes say "partial"?</strong></summary><br>Canvas can refuse or time out one source, a course can have a tab turned off, or a list can be capped. The answer then names the source and reason instead of implying the list is complete.</details>
+
+<details><summary><strong>Can I use it without a shell, for example in a hosted chat?</strong></summary><br>Yes, through the optional hosted server. Each student then enters their own token on a private Connect page. See <a href="INSTALL.md#hosted-remote-mcp">hosted deployment</a>.</details>
+
+<details><summary><strong>Where is my data kept?</strong></summary><br>Your token is in the OS credential store. Course nicknames and cached course facts live in your user data folder and contain no credentials. Optional durable snapshots are encrypted. Requests go only to Canvas (and, in hosted mode, to your own server).</details>
+
+## Project status
+
+Canvas for Agents 1.1 is the current line: three MCP tools, the `school` and `canvas-setup` skills, the `canvas` CLI, and a Claude Code plugin. Core read and write paths are covered by tests against a mock Canvas, and the read paths have been spot-checked against a live account. Known gaps are tracked in [SPEC.md](SPEC.md) and [DECISIONS.md](DECISIONS.md).
+
+MIT licensed. Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md).

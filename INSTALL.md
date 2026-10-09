@@ -5,7 +5,7 @@ There are two ways to run it:
 - **Local (recommended).** The `canvas` command runs on the student's own computer and the agent starts it as a stdio MCP server. Works with any MCP host that can launch a local command.
 - **Hosted.** A Streamable HTTP server on Vercel for remote clients that cannot launch local commands. Each student signs in with OAuth and enters their own Canvas token on a private Connect page.
 
-Before either, confirm your school allows personal access tokens and this kind of integration (see the policy note in the [README](README.md#policy)).
+Before either, confirm your school allows personal access tokens and this kind of integration (see the policy note in the [README](SECURITY.md#known-limits)).
 
 ## 1. Install the `canvas` command
 

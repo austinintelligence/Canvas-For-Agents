@@ -1570,9 +1570,9 @@ mod tests {
     use crate::test_support::{MockResponse, mock_canvas};
     #[test]
     fn planner_items_carry_the_assignment_id_and_comment_flag() {
-        let live = json!({"plannable_type":"assignment","plannable_date":"2026-10-06T04:59:00Z","course_id":110796,"context_name":"Biology","plannable":{"id":2734251,"title":"De-extinction","due_at":"2026-10-06T04:59:00Z","points_possible":20.0},"submissions":{"submitted":true,"graded":true,"has_feedback":true,"missing":false}});
+        let live = json!({"plannable_type":"assignment","plannable_date":"2026-10-06T04:59:00Z","course_id":12,"context_name":"Biology","plannable":{"id":34,"title":"Lab report","due_at":"2026-10-06T04:59:00Z","points_possible":20.0},"submissions":{"submitted":true,"graded":true,"has_feedback":true,"missing":false}});
         let item = compact_planner_item(&live);
-        assert_eq!(item["plannable_id"], json!(2734251));
+        assert_eq!(item["plannable_id"], json!(34));
         assert_eq!(item["has_feedback"], json!(true));
         let docs_shape = json!({"plannable_type":"assignment","plannable":{"id":7},"submissions":{"with_feedback":false}});
         assert_eq!(compact_planner_item(&docs_shape)["has_feedback"], json!(false), "docs spelling is read too");
