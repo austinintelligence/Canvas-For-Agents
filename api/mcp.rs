@@ -82,7 +82,10 @@ async fn auth_route(route: &str, request: Request) -> Result<Response<ResponseBo
     match (route, method.as_str()) {
         ("resource-metadata", "GET") => json_response(200, &auth.resource_metadata(), cors),
         ("authorization-metadata", "GET") => json_response(200, &auth.authorization_metadata(), cors),
-        ("authorize", "GET") => web_response(auth.authorize_get(request.uri().query().unwrap_or("")).await, cors),
+        ("authorize", "GET") => {
+            let caller = client_address([header(&request, "x-vercel-forwarded-for"), header(&request, "x-real-ip"), header(&request, "x-forwarded-for")]);
+            web_response(auth.authorize_get(request.uri().query().unwrap_or(""), caller.as_deref()).await, cors)
+        }
         ("authorize", "POST") => match request_bytes(request, MAX_AUTH_REQUEST_BYTES).await? {
             Some(bytes) => web_response(auth.authorize_post(&bytes).await, cors),
             None => too_large(cors),

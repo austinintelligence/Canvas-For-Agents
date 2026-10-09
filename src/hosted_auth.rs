@@ -24,6 +24,12 @@ const REFRESH_TTL: u64 = 30 * 24 * 60 * 60;
 const REFRESH_REPLAY_TTL: u64 = 24 * 60 * 60;
 const REFRESH_INFLIGHT_TTL: u64 = 60;
 const CLIENT_TTL: u64 = 90 * 24 * 60 * 60;
+/// A registration that is never used to start an authorization expires after a day, so abandoned or
+/// abusive registrations cannot accumulate; first use slides it to `CLIENT_TTL`.
+const PROVISIONAL_CLIENT_TTL: u64 = 24 * 60 * 60;
+const AUTHORIZE_WINDOW: u64 = 60 * 60;
+const AUTHORIZE_PER_CALLER: i64 = 120;
+const METADATA_DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const REGISTRATION_WINDOW: u64 = 60 * 60;
 const REGISTRATIONS_PER_CALLER: u64 = 20;
 const REGISTRATIONS_GLOBAL: u64 = 500;
@@ -217,19 +223,29 @@ impl HostedAuth {
     fn resource_metadata_url(&self) -> String {
         format!("{}/.well-known/oauth-protected-resource/mcp", self.base)
     }
-    pub async fn authorize_get(&self, query: &str) -> WebResponse {
+    pub async fn authorize_get(&self, query: &str, caller: Option<&str>) -> WebResponse {
         let form = match parse_form(query) {
             Ok(form) => form,
             Err(error) => return error_page(error),
         };
+        // Each authorize request can store a flow and fetch a metadata document; bound it per caller.
+        match self.redis.count_attempt(&format!("canvas:oauth:authorize-rate:{}", token_hash(&caller_bucket(caller))), AUTHORIZE_WINDOW).await {
+            Ok(count) if count > AUTHORIZE_PER_CALLER => return error_page(AuthError { status: 429, code: "temporarily_unavailable", message: "too many authorization attempts; try again later".to_string() }),
+            Ok(_) => {}
+            Err(error) => return error_page(error),
+        }
         // Until the client and its redirect are verified, errors stay on this server (RFC 6749 §4.1.2.1).
         let client = match self.resolve_client(&form).await {
             Ok(client) => client,
             Err(error) => return error_page(error),
         };
         let state = form.get("state").cloned().unwrap_or_default();
+        let kind = client.kind;
         match self.begin_flow(&form, client).await {
             Ok(response) => response,
+            // Self-registered and metadata-document redirects are chosen by whoever registered them, so an
+            // automatic error redirect would make this server an open redirector. Show the error here.
+            Err((_, error)) if kind != ClientKind::Chatgpt => error_page(error),
             Err((redirect_uri, error)) => authorization_error_redirect(&self.base, &redirect_uri, &state, error),
         }
     }
@@ -303,14 +319,14 @@ impl HostedAuth {
             }
             let value: Value = serde_json::from_slice(bytes).map_err(|_| metadata_error("registration must be a JSON object"))?;
             let registration = validate_registration(&value)?;
-            let caller = token_hash(caller.map(str::trim).filter(|caller| !caller.is_empty()).unwrap_or("unknown"));
+            let caller = token_hash(&caller_bucket(caller));
             if !self.redis.registration_allowed(&format!("canvas:oauth:register-rate:{caller}"), "canvas:oauth:register-rate:global").await? {
                 return Err(AuthError { status: 429, code: "temporarily_unavailable", message: "too many client registrations; try again later".to_string() });
             }
             let client_id = format!("{REGISTERED_CLIENT_PREFIX}{}", opaque_token());
             let issued_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             let record = RegisteredClient { schema_version: CLIENT_SCHEMA.to_string(), client_id: client_id.clone(), client_name: registration.client_name.clone(), redirect_uris: registration.redirect_uris.clone(), issued_at };
-            self.redis.set(&client_key(&client_id), &self.seal(&record)?, CLIENT_TTL).await?;
+            self.redis.set(&client_key(&client_id), &self.seal(&record)?, PROVISIONAL_CLIENT_TTL).await?;
             let mut response = json!({
                 "client_id": client_id,
                 "client_id_issued_at": issued_at,
@@ -397,6 +413,9 @@ impl HostedAuth {
                         return Err(input_error("authorization code binding does not match"));
                     }
                     let verifier = required(&form, "code_verifier")?;
+                    if !(43..=128).contains(&verifier.len()) {
+                        return Err(input_error("code_verifier must be 43 to 128 characters (RFC 7636)"));
+                    }
                     let actual = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
                     if !constant_time_eq(actual.as_bytes(), record.code_challenge.as_bytes()) {
                         return Err(input_error("PKCE verification failed"));
@@ -699,7 +718,9 @@ impl Redis {
         self.command(json!(["EVAL", script, 1, key, window])).await?.as_i64().ok_or_else(|| config_error("credential store did not confirm the attempt counter"))
     }
     async fn registration_allowed(&self, caller_key: &str, global_key: &str) -> Result<bool, AuthError> {
-        let script = "local caller=redis.call('INCR',KEYS[1]); if redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; local total=redis.call('INCR',KEYS[2]); if redis.call('TTL',KEYS[2])<0 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; if caller>tonumber(ARGV[2]) or total>tonumber(ARGV[3]) then return 0 end; return 1";
+        // Check the caller's own limit before touching the global counter, so one caller over its
+        // limit cannot exhaust registration for everyone else.
+        let script = "local caller=redis.call('INCR',KEYS[1]); if redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; if caller>tonumber(ARGV[2]) then return 0 end; local total=redis.call('INCR',KEYS[2]); if redis.call('TTL',KEYS[2])<0 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; if total>tonumber(ARGV[3]) then return 0 end; return 1";
         match self.command(json!(["EVAL", script, 2, caller_key, global_key, REGISTRATION_WINDOW, REGISTRATIONS_PER_CALLER, REGISTRATIONS_GLOBAL])).await?.as_i64() {
             Some(0) => Ok(false),
             Some(1) => Ok(true),
@@ -861,8 +882,20 @@ fn public_client_metadata(object: &Map<String, Value>) -> Result<(), &'static st
     }
     Ok(())
 }
+/// Rate-limit bucket for a caller address: IPv6 by /64 (one subscriber's prefix), IPv4 as-is.
+fn caller_bucket(caller: Option<&str>) -> String {
+    let caller = caller.map(str::trim).filter(|caller| !caller.is_empty()).unwrap_or("unknown");
+    match caller.parse::<std::net::Ipv6Addr>() {
+        Ok(address) if address.to_ipv4_mapped().is_none() => {
+            let segments = address.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", segments[0], segments[1], segments[2], segments[3])
+        }
+        _ => caller.to_string(),
+    }
+}
 fn clean_client_name(raw: &str) -> Option<String> {
-    let name = raw.chars().filter(|character| !character.is_control()).take(MAX_CLIENT_NAME_CHARS).collect::<String>();
+    // Bidi overrides and invisible characters could visually reorder the Connect page's warning.
+    let name = crate::render::strip_hidden_characters(raw).chars().filter(|character| !character.is_control()).take(MAX_CLIENT_NAME_CHARS).collect::<String>();
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -893,7 +926,7 @@ async fn fetch_client_metadata(url: &Url) -> Result<Value, AuthError> {
     serde_json::from_slice(&bytes).map_err(|_| client_error("the client metadata document is not valid JSON"))
 }
 async fn resolve_public_addresses(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-    let addresses = tokio::net::lookup_host((host, port)).await.ok()?.collect::<BTreeSet<_>>();
+    let addresses = tokio::time::timeout(METADATA_DNS_TIMEOUT, tokio::net::lookup_host((host, port))).await.ok()?.ok()?.collect::<BTreeSet<_>>();
     (!addresses.is_empty() && addresses.iter().all(|address| is_public_ip(address.ip()))).then(|| addresses.into_iter().collect())
 }
 /// The fetched document must name itself and list the exact redirect in use. Returns its display name.
@@ -942,7 +975,11 @@ fn client_notice(flow: &PendingFlow) -> String {
     };
     // MCP authorization spec, localhost redirect risks: any local process can bind a loopback port.
     let provenance = if Url::parse(&flow.redirect_uri).is_ok_and(|url| is_loopback_url(&url)) { format!("{provenance}<br>Any program on this computer could use this name, so make sure you started this yourself.") } else { provenance };
-    format!("<p class=client><b>{}</b> wants to use your Canvas account.<br>When you finish you will return to <b>{}</b>.{provenance}</p><p>Continue only if you just started connecting Canvas from that app.</p>", escape_html(&name), escape_html(&destination))
+    if flow.client_kind == ClientKind::Chatgpt {
+        return format!("<p class=client><b>{}</b> wants to use your Canvas account.<br>When you finish you will return to <b>{}</b>.{provenance}</p><p>Continue only if you just started connecting Canvas from that app.</p>", escape_html(&name), escape_html(&destination));
+    }
+    // Unverified names come second: the destination is what actually receives access.
+    format!("<p class=client>An app that returns to <b>{}</b> wants to use your Canvas account. It calls itself <b>{}</b>.{provenance}</p><p>Continue only if you just started connecting Canvas from that app and recognize that destination.</p>", escape_html(&destination), escape_html(&name))
 }
 /// CSP `form-action` sources the Connect form needs: browsers check form-action against the redirect
 /// that ends the flow, so it must name exactly that origin (or app scheme), and nothing broader.
@@ -1085,6 +1122,14 @@ fn oauth_error(error: AuthError) -> WebResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rate_limit_buckets_group_ipv6_subscribers_and_names_drop_bidi_tricks() {
+        assert_eq!(caller_bucket(Some("2001:db8:1:2:aaaa::1")), caller_bucket(Some("2001:db8:1:2:bbbb::9")));
+        assert_ne!(caller_bucket(Some("2001:db8:1:2::1")), caller_bucket(Some("2001:db8:1:3::1")));
+        assert_eq!(caller_bucket(Some("203.0.113.7")), "203.0.113.7");
+        assert_eq!(caller_bucket(None), "unknown");
+        assert_eq!(clean_client_name("Claude\u{202E}evil\u{200B}").as_deref(), Some("Claudeevil"));
+    }
     use crate::test_support::{MockResponse, mock_canvas};
     fn test_auth() -> HostedAuth {
         HostedAuth { redis: Redis { client: reqwest::Client::new(), url: "https://redis.invalid".into(), token: "unused".into() }, cipher: XChaCha20Poly1305::new(Key::from_slice(&[7_u8; 32])), base: "https://canvas-agent.example".into(), default_canvas_url: String::new() }
@@ -1419,6 +1464,8 @@ mod tests {
                         json!("OK")
                     }
                     "EVAL" if text(1).contains("registration") || text(1).contains("tonumber(ARGV[2])") => json!(1),
+                    // Attempt counters (authorize rate limit): first attempt in the window.
+                    "EVAL" if text(1).contains("'INCR'") => json!(1),
                     "EVAL" => store.get(&text(3)).cloned().map_or(Value::Null, Value::String),
                     _ => Value::Null,
                 };
@@ -1436,22 +1483,24 @@ mod tests {
         assert!(registered.get("client_secret").is_none());
         assert!(!store.lock().unwrap()[&client_key(&client_id)].contains("Claude Code"), "registrations are sealed at rest");
         let query = |redirect: &str, extra: &str| format!("client_id={client_id}&redirect_uri={}&response_type=code&code_challenge={}&code_challenge_method=S256&state=s1{extra}", url::form_urlencoded::byte_serialize(redirect.as_bytes()).collect::<String>(), challenge());
-        let page = auth.authorize_get(&query("http://localhost:54321/callback", "&resource=https%3A%2F%2Fcanvas-agent.example%2Fmcp")).await;
+        let page = auth.authorize_get(&query("http://localhost:54321/callback", "&resource=https%3A%2F%2Fcanvas-agent.example%2Fmcp"), None).await;
         assert_eq!(page.status, 200, "{}", page.body);
         assert!(page.body.contains("Claude Code"));
         assert_eq!(page.form_action.as_deref(), Some("http://localhost:54321"));
         let flow = store.lock().unwrap().iter().find(|(key, _)| key.starts_with("canvas:oauth:flow:")).map(|(_, value)| value.clone()).expect("stored flow");
         let flow: PendingFlow = serde_json::from_str(&flow).unwrap();
         assert_eq!((flow.resource.as_str(), flow.redirect_uri.as_str(), flow.client_kind), ("https://canvas-agent.example", "http://localhost:54321/callback", ClientKind::Registered));
-        let mismatch = auth.authorize_get(&query("http://evil.example/callback", "")).await;
+        let mismatch = auth.authorize_get(&query("http://evil.example/callback", ""), None).await;
         assert_eq!((mismatch.status, mismatch.location.is_none()), (400, true), "unregistered redirects are never followed");
-        let mismatch = auth.authorize_get(&query("https://evil.example/callback", "")).await;
+        let mismatch = auth.authorize_get(&query("https://evil.example/callback", ""), None).await;
         assert_eq!((mismatch.status, mismatch.location.is_none()), (400, true));
-        let bad_resource = auth.authorize_get(&query("http://localhost:1/callback", "&resource=https%3A%2F%2Fevil.example%2Fmcp")).await;
-        assert_eq!(redirect_pairs(&bad_resource).get("error").map(String::as_str), Some("invalid_target"));
-        let plain = auth.authorize_get(&query("http://localhost:1/callback", "").replace("S256", "plain")).await;
-        assert_eq!(redirect_pairs(&plain).get("error").map(String::as_str), Some("invalid_request"));
-        let unknown = auth.authorize_get(&query("http://localhost:1/callback", "").replace(&client_id, &format!("{REGISTERED_CLIENT_PREFIX}{}", opaque_token()))).await;
+        let bad_resource = auth.authorize_get(&query("http://localhost:1/callback", "&resource=https%3A%2F%2Fevil.example%2Fmcp"), None).await;
+        // Unverified clients chose their own redirect, so errors stay on this server (no open redirector).
+        assert_eq!((bad_resource.status, bad_resource.location.is_none()), (400, true), "{}", bad_resource.body);
+        assert!(bad_resource.body.contains("resource does not match"));
+        let plain = auth.authorize_get(&query("http://localhost:1/callback", "").replace("S256", "plain"), None).await;
+        assert_eq!((plain.status, plain.location.is_none()), (400, true));
+        let unknown = auth.authorize_get(&query("http://localhost:1/callback", "").replace(&client_id, &format!("{REGISTERED_CLIENT_PREFIX}{}", opaque_token())), None).await;
         assert_eq!((unknown.status, unknown.location.is_none()), (400, true));
         task.abort();
         let rejected = test_auth().register(br#"{"redirect_uris":["javascript:alert(1)"]}"#, None).await;

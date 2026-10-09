@@ -711,8 +711,15 @@ pub(crate) fn scrub_string(value: &str) -> String {
 /// Drop control characters (keeping newlines and tabs) and invisible format characters that can
 /// hide instructions from a human reviewer: bidi overrides/isolates, zero-width space, word joiners,
 /// a mid-text BOM, and Unicode tag characters. ZWJ/ZWNJ and LRM/RLM are kept for real scripts.
+/// Remove invisible format characters that can hide or reorder text (see [`clean_characters`]).
+pub(crate) fn strip_hidden_characters(value: &str) -> String {
+    value.chars().filter(|&c| !is_hidden_character(c)).collect()
+}
+fn is_hidden_character(c: char) -> bool {
+    matches!(c as u32, 0x200B | 0x2060..=0x2064 | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF | 0xE0000..=0xE007F)
+}
 fn clean_characters(value: &str) -> String {
-    let hidden = |c: char| matches!(c as u32, 0x200B | 0x2060..=0x2064 | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF | 0xE0000..=0xE007F);
+    let hidden = is_hidden_character;
     if !value.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || hidden(c) || c == '\r') {
         return value.to_string();
     }

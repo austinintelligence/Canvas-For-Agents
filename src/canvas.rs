@@ -1083,7 +1083,7 @@ impl CanvasSession {
             let message = safe_value.get("errors").and_then(Value::as_array).and_then(|errors| errors.first()).and_then(|error| error.get("message")).and_then(Value::as_str).or_else(|| safe_value.get("message").and_then(Value::as_str)).or_else(|| safe_value.as_str()).unwrap_or("Canvas did not accept the request").to_string();
             let message = render::compact_text(&message, 2_000);
             return Err(match status {
-                StatusCode::UNAUTHORIZED => classify_unauthorized(&safe_value, message),
+                StatusCode::UNAUTHORIZED => classify_unauthorized(&headers, &safe_value, message),
                 StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
                 StatusCode::NOT_FOUND => AppError::NotFound(message),
                 _ => AppError::Http { status: status.as_u16(), message },
@@ -1337,9 +1337,19 @@ fn is_safe_canvas_web_url(url: &Url) -> bool {
 /// Canvas answers 401 both for a dead token (`"status":"unauthenticated"`, "Invalid access token")
 /// and for some ordinary permission failures (`"status":"unauthorized"`, "user not authorized to
 /// perform that action"). Only the first means "reconnect"; hosted mode revokes grants on it.
-fn classify_unauthorized(body: &Value, message: String) -> AppError {
+/// A 401 without Canvas's own invalid-token signal (an SSO or gateway page during an incident) is
+/// reported as a Canvas error, because hosted mode revokes grants on `TokenRejected`.
+fn classify_unauthorized(headers: &reqwest::header::HeaderMap, body: &Value, message: String) -> AppError {
     let status = body.get("status").and_then(Value::as_str).unwrap_or("");
-    if status.eq_ignore_ascii_case("unauthorized") || message.to_ascii_lowercase().contains("not authorized") { AppError::PermissionDenied(message) } else { AppError::TokenRejected }
+    let lower = message.to_ascii_lowercase();
+    let canvas_challenge = headers.get(reqwest::header::WWW_AUTHENTICATE).and_then(|value| value.to_str().ok()).is_some_and(|value| value.to_ascii_lowercase().contains("canvas"));
+    if status.eq_ignore_ascii_case("unauthorized") || lower.contains("not authorized") {
+        AppError::PermissionDenied(message)
+    } else if status.eq_ignore_ascii_case("unauthenticated") || lower.contains("access token") || canvas_challenge {
+        AppError::TokenRejected
+    } else {
+        AppError::Http { status: 401, message }
+    }
 }
 fn session_handoff_error() -> AppError {
     AppError::Config("Canvas could not prepare a browser session.".to_string())
@@ -1525,10 +1535,20 @@ mod tests {
     use crate::test_support::{MockResponse, mock_canvas};
     #[tokio::test]
     async fn canvas_401_distinguishes_dead_tokens_from_permission_failures() {
-        let (base, task) = mock_canvas(move |_, path, _| if path.starts_with("/api/v1/forbidden") { MockResponse::json(401, r#"{"status":"unauthorized","errors":[{"message":"user not authorized to perform that action"}]}"#) } else { MockResponse::json(401, r#"{"status":"unauthenticated","errors":[{"message":"Invalid access token."}]}"#) }).await;
+        let (base, task) = mock_canvas(move |_, path, _| {
+            if path.starts_with("/api/v1/forbidden") {
+                MockResponse::json(401, r#"{"status":"unauthorized","errors":[{"message":"user not authorized to perform that action"}]}"#)
+            } else if path.starts_with("/api/v1/gateway") {
+                MockResponse::json(401, "<html>Sign in</html>")
+            } else {
+                MockResponse::json(401, r#"{"status":"unauthenticated","errors":[{"message":"Invalid access token."}]}"#)
+            }
+        })
+        .await;
         let session = CanvasSession::new(&base, "token").unwrap();
         assert!(matches!(session.get_json("/api/v1/forbidden", &[]).await, Err(AppError::PermissionDenied(_))), "a permission failure must not send the student to reconnect");
         assert!(matches!(session.get_json("/api/v1/users/self/profile", &[]).await, Err(AppError::TokenRejected)));
+        assert!(matches!(session.get_json("/api/v1/gateway", &[]).await, Err(AppError::Http { status: 401, .. })), "an unexplained 401 must not revoke a hosted grant");
         task.abort();
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
