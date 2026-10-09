@@ -1,5 +1,5 @@
 use crate::app::AppError;
-use crate::canvas::CanvasSession;
+use crate::canvas::{CanvasSession, is_public_ip};
 use crate::config::{hosted_store, hosted_store_result, normalize_base_url};
 use crate::model::ActiveProfile;
 use base64::Engine;
@@ -918,38 +918,6 @@ fn is_registered_client_id(value: &str) -> bool {
 /// An S256 challenge is the unpadded base64url SHA-256 digest: exactly 43 characters.
 fn valid_code_challenge(value: &str) -> bool {
     value.len() == 43 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-/// Mirrors `canvas::is_public_ip` (private to that module): globally routable unicast only.
-fn is_public_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => is_public_ipv4(address),
-        IpAddr::V6(address) => is_public_ipv6(address),
-    }
-}
-fn is_public_ipv4(address: Ipv4Addr) -> bool {
-    let [a, b, c, d] = address.octets();
-    !(address.is_private()
-        || address.is_loopback()
-        || address.is_link_local()
-        || address.is_broadcast()
-        || address.is_multicast()
-        || address.is_unspecified()
-        || a == 0
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 198 && (b == 18 || b == 19))
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 240
-        || (a == 255 && b == 255 && c == 255 && d == 255))
-}
-fn is_public_ipv6(address: Ipv6Addr) -> bool {
-    if let Some(v4) = address.to_ipv4_mapped() {
-        return is_public_ipv4(v4);
-    }
-    let segments = address.segments();
-    (segments[0] & 0xe000) == 0x2000 && !(segments[0] == 0x2001 && segments[1] < 0x0200) && !(segments[0] == 0x2001 && segments[1] == 0x0db8) && segments[0] != 0x2002 && !(segments[0] == 0x2620 && segments[1] == 0x004f && segments[2] == 0x8000) && !(segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
 }
 /// Where the browser lands after Connect, in words a person can check against the app they started from.
 fn redirect_display(raw: &str) -> String {

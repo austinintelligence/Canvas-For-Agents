@@ -1155,7 +1155,8 @@ fn is_configured_origin_ip(address: IpAddr) -> bool {
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
-fn is_public_ip(address: IpAddr) -> bool {
+/// Globally routable unicast only; shared by Canvas transfers and hosted OAuth metadata fetches.
+pub(crate) fn is_public_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_ipv4(address),
         IpAddr::V6(address) => is_public_ipv6(address),
