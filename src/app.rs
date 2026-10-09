@@ -331,7 +331,8 @@ impl App {
         let courses = session.active_courses(100).await?;
         let scope = self.resolve_course_scope(&within, &courses).await?;
         let limit = requested_limit.unwrap_or(30).clamp(1, 100) as usize;
-        let (sources, activity_result, todo_result) = tokio::join!(session.search_sources(&courses, scope.as_deref(), &[], canvas::RETRIEVAL_BUDGET), session.activity_collection(canvas::RETRIEVAL_BUDGET), session.todo_collection(canvas::RETRIEVAL_BUDGET));
+        let window_start = from.as_deref().and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()).unwrap_or_else(|| NaiveDate::parse_from_str(&self.profile_date_days_ago(7), "%Y-%m-%d").unwrap_or_default());
+        let (sources, activity_result, todo_result) = tokio::join!(session.search_sources(&courses, scope.as_deref(), &[], canvas::RETRIEVAL_BUDGET), session.activity_since(window_start, ACTIVITY_LIMIT), session.todo_collection(ACTIVITY_LIMIT));
         let sources = sources?;
         let mut warnings = sources.warnings;
         warnings.extend(refresh_warning);
@@ -354,14 +355,19 @@ impl App {
         changes.truncate(limit);
         let mut activity = Vec::new();
         match activity_result {
-            Ok(values) => activity.extend(values),
+            Ok(found) => {
+                if found.capped {
+                    warnings.push(format!("activity: truncated at {ACTIVITY_LIMIT} items before the window start; narrow from= or the answer is incomplete"));
+                }
+                activity.extend(found.items);
+            }
             Err(error) if is_optional_read_error(&error) => {
                 warnings.push(format!("activity: could not be read ({error})"));
             }
             Err(error) => return Err(error),
         }
         match todo_result {
-            Ok(values) => activity.extend(values),
+            Ok(found) => activity.extend(found.items),
             Err(error) if is_optional_read_error(&error) => {
                 warnings.push(format!("todo: could not be read ({error})"));
             }
@@ -407,7 +413,9 @@ impl App {
         let courses = session.active_courses(100).await?;
         let scope = self.resolve_course_scope(&input.within, &courses).await?;
         let timezone = self.inner.profile.as_ref().and_then(|p| p.timezone.as_deref());
-        let sources = session.search_sources(&courses, scope.as_deref(), &kinds, limit).await?;
+        // "new" means activity or to-do evidence (SKILL.md), so a recency-only search needs no catalog walk.
+        let recency_only = kinds.is_empty() && !states.is_empty() && states.iter().all(|state| matches!(state.as_str(), "new" | "activity" | "recent"));
+        let sources = if recency_only { canvas::SourceSearch { items: Vec::new(), warnings: Vec::new() } } else { session.search_sources(&courses, scope.as_deref(), &kinds, limit).await? };
         let mut candidates = sources.items;
         let mut retrieval_warnings = sources.warnings;
         if courses.len() >= 100 {
@@ -416,9 +424,10 @@ impl App {
         // Only `changes` advances the semantic baseline; a search that did so would mark changes as seen unshown.
         let recency = states.iter().any(|state| matches!(state.as_str(), "new" | "activity" | "recent"));
         if recency {
-            let (activity, todo) = tokio::join!(session.activity_collection(canvas::RETRIEVAL_BUDGET), session.todo_collection(canvas::RETRIEVAL_BUDGET));
+            let since = input.from.as_deref().and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()).unwrap_or_else(|| NaiveDate::parse_from_str(&self.profile_date_days_ago(7), "%Y-%m-%d").unwrap_or_default());
+            let (activity, todo) = tokio::join!(session.activity_since(since, ACTIVITY_LIMIT), session.todo_collection(ACTIVITY_LIMIT));
             match activity {
-                Ok(values) => candidates.extend(values.into_iter().map(|value| {
+                Ok(found) => candidates.extend(found.items.into_iter().map(|value| {
                     json!({
                         "kind":"activity", "reference":value.get("url").or_else(|| value.get("id")).cloned().unwrap_or(Value::Null),
                         "title":value.get("title").or_else(|| value.get("message")).cloned().unwrap_or(Value::String("Canvas activity".to_string())),
@@ -429,7 +438,7 @@ impl App {
                 Err(error) => return Err(error),
             }
             match todo {
-                Ok(values) => candidates.extend(values.into_iter().map(|value| {
+                Ok(found) => candidates.extend(found.items.into_iter().map(|value| {
                     json!({
                         "kind":"activity", "source_kind":"todo", "reference":value.get("url").or_else(|| value.get("id")).cloned().unwrap_or(Value::Null),
                         "title":value.get("assignment_name").or_else(|| value.get("title")).or_else(|| value.get("name")).cloned().unwrap_or(Value::String("Canvas to-do".to_string())),
@@ -824,11 +833,11 @@ impl App {
         let mut calendar = Vec::new();
         if let Some(planner) = planner {
             match planner {
-                Ok(values) => {
-                    if values.len() >= canvas::RETRIEVAL_BUDGET {
-                        warnings.push("planner: retrieval reached the 5,000-item safety budget; narrow the date or course scope".to_string());
+                Ok(found) => {
+                    if found.capped {
+                        warnings.push(format!("planner: truncated at {} items; narrow the date or course scope", ACTIVITY_LIMIT));
                     }
-                    calendar = values.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)) == Some(date)).filter(|item| !same_work_item(item, &assignments)).take(limit).collect();
+                    calendar = found.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)) == Some(date)).filter(|item| !same_work_item(item, &assignments)).take(limit).collect();
                 }
                 Err(error) if is_optional_read_error(&error) => {
                     warnings.push(format!("calendar: could not be read ({error})"));
@@ -881,11 +890,11 @@ impl App {
         let mut calendar = Vec::new();
         if let Some(planner) = planner {
             match planner {
-                Ok(values) => {
-                    if values.len() >= canvas::RETRIEVAL_BUDGET {
-                        warnings.push("planner: retrieval reached the 5,000-item safety budget; narrow the date or course scope".to_string());
+                Ok(found) => {
+                    if found.capped {
+                        warnings.push(format!("planner: truncated at {} items; narrow the date or course scope", ACTIVITY_LIMIT));
                     }
-                    calendar = values.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date >= from && date <= to)).take(limit).collect();
+                    calendar = found.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date >= from && date <= to)).take(limit).collect();
                 }
                 Err(error) if is_optional_read_error(&error) => {
                     warnings.push(format!("calendar: could not be read ({error})"));
@@ -1198,6 +1207,9 @@ fn course_choices(courses: &[Value], only: Option<&std::collections::BTreeSet<St
         _ => choices.join(", "),
     }
 }
+/// Most items fetched from any single activity, to-do, or planner read. Activity is newest-first,
+/// so reads usually stop at the window start long before this cap.
+const ACTIVITY_LIMIT: usize = 200;
 /// An explicit warning (code `truncated`) whenever a limit hides results, with the true total.
 fn truncation_warning(what: &str, total: usize, limit: usize) -> Option<String> {
     (total > limit).then(|| format!("Results truncated: showing {limit} of {total} {what}. Raise limit (maximum 100) or narrow with course=, a query, or dates."))

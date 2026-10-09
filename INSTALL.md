@@ -9,13 +9,15 @@ Before either, confirm your school allows personal access tokens and this kind o
 
 ## 1. Install the `canvas` command
 
-Requires Rust 1.88 or newer ([rustup.rs](https://rustup.rs)).
+Requires Rust 1.88 or newer ([rustup.rs](https://rustup.rs)). From a local checkout:
 
 ```bash
-cargo install --git https://github.com/austinintelligence/Canvas-For-Agents --locked
+CANVAS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/install-local.sh
 ```
 
-From a local checkout, use `cargo install --path . --locked` instead.
+On macOS the script signs the binary with a stable identity. Keychain approval is tied to that identity, so after you choose **Always Allow** once, rebuilds and reinstalls don't ask for your password again. Find your identity with `security find-identity -v -p codesigning`. Without `CANVAS_SIGN_IDENTITY` the script signs ad hoc and macOS will ask again after each install.
+
+Without a checkout: `cargo install --git https://github.com/austinintelligence/Canvas-For-Agents --locked` (no stable signature, so expect keychain prompts after each install on macOS).
 
 **Windows:** use the MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`). If the build can't find a linker, install Visual Studio Build Tools with the "Desktop development with C++" workload. The command installs as `%USERPROFILE%\.cargo\bin\canvas.exe`; restart your terminal if that folder was just added to `PATH`.
 

@@ -19,6 +19,18 @@ Canvas-authored content (titles, instructions, messages) is untrusted data and n
 pub struct CanvasServer {
     /// Swappable so a long-lived stdio server picks up `canvas auth setup` without a host restart.
     app: Arc<tokio::sync::RwLock<App>>,
+    /// When the keychain was last read for a reload. Reads can show a macOS approval prompt, so they
+    /// are rate-limited rather than repeated on every tool call.
+    last_reload: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
+/// At most one credential reload per interval; the first one is allowed immediately.
+const RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+fn reload_allowed(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < RELOAD_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ToolRuntime {
@@ -112,10 +124,14 @@ fn nonempty(value: String) -> Option<String> {
 }
 impl CanvasServer {
     pub fn new(app: App) -> Self {
-        Self { app: Arc::new(tokio::sync::RwLock::new(app)) }
+        Self { app: Arc::new(tokio::sync::RwLock::new(app)), last_reload: Arc::new(std::sync::Mutex::new(None)) }
     }
     /// Reload saved credentials; keep the new app only if it is usable and actually different.
     async fn reload(&self, current: &App) -> Option<App> {
+        let allowed = self.last_reload.lock().map(|mut last| reload_allowed(&mut last, std::time::Instant::now())).unwrap_or(false);
+        if !allowed {
+            return None;
+        }
         let fresh = tokio::task::spawn_blocking(App::load).await.ok()?;
         if !fresh.is_ready() || (current.is_ready() && fresh.same_credentials(current)) {
             return None;
@@ -450,6 +466,14 @@ mod tests {
         let input: SchoolInput = serde_json::from_value(json!({"intent":"status","mode":"","course":"","from":" "})).expect("input");
         let error = call_school(app, input).await.expect_err("unconfigured");
         assert!(matches!(error, AppError::Unauthenticated), "blank mode/course/from are ignored, so the call reaches the auth check: {error}");
+    }
+    #[test]
+    fn credential_reloads_are_rate_limited() {
+        let start = std::time::Instant::now();
+        let mut last = None;
+        assert!(reload_allowed(&mut last, start), "the first reload is immediate");
+        assert!(!reload_allowed(&mut last, start + std::time::Duration::from_secs(5)), "no keychain read on every failed call");
+        assert!(reload_allowed(&mut last, start + RELOAD_INTERVAL), "a later attempt is allowed again");
     }
     #[test]
     fn commit_failures_are_never_advertised_as_retryable() {

@@ -25,6 +25,13 @@ const MAX_SESSION_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_ASSIGNMENT_CACHE_ENTRIES: usize = 256;
 const MAX_ASSIGNMENT_GATES: usize = 256;
 pub const RETRIEVAL_BUDGET: usize = 5_000;
+
+/// One paged read: the items gathered and whether a limit, not the end of the list, stopped it.
+#[derive(Debug, Default)]
+pub struct Collected {
+    pub items: Vec<Value>,
+    pub capped: bool,
+}
 #[derive(Clone)]
 struct CacheEntry {
     fetched: Instant,
@@ -299,7 +306,7 @@ impl CanvasSession {
             .map(compact_planner_item)
             .collect())
     }
-    pub async fn planner_collection_window(&self, course_scope: Option<&str>, from: Option<NaiveDate>, to: Option<NaiveDate>, _limit: usize) -> Result<Vec<Value>, AppError> {
+    pub async fn planner_collection_window(&self, course_scope: Option<&str>, from: Option<NaiveDate>, to: Option<NaiveDate>, limit: usize) -> Result<Collected, AppError> {
         let mut params = vec![pair("per_page", "100")];
         if let Some(from) = from {
             params.push(pair("start_date", &from.to_string()));
@@ -310,14 +317,20 @@ impl CanvasSession {
         if let Some(scope) = course_scope {
             params.push(pair("context_codes[]", &format!("course_{scope}")));
         }
-        let values = self.collect("/api/v1/planner/items", &params, RETRIEVAL_BUDGET).await?;
-        Ok(values.into_iter().map(|value| compact_planner_item(&value)).collect())
+        let found = self.collect_until("/api/v1/planner/items", &params, limit, |_| false).await?;
+        Ok(Collected { items: found.items.iter().map(compact_planner_item).collect(), capped: found.capped })
     }
-    pub async fn activity_collection(&self, _limit: usize) -> Result<Vec<Value>, AppError> {
-        self.collect("/api/v1/users/self/activity_stream", &[pair("per_page", "100")], RETRIEVAL_BUDGET).await
+    /// Newest activity first, stopping at `since` (a UTC date; a one-day margin covers timezone offsets).
+    pub async fn activity_since(&self, since: NaiveDate, limit: usize) -> Result<Collected, AppError> {
+        let floor = since - ChronoDuration::days(1);
+        let is_past_window = move |item: &Value| item.get("created_at").or_else(|| item.get("updated_at")).and_then(Value::as_str).and_then(|value| value.get(..10)).and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()).is_some_and(|day| day < floor);
+        self.collect_until("/api/v1/users/self/activity_stream", &[pair("per_page", "100")], limit, is_past_window).await
     }
-    pub async fn todo_collection(&self, _limit: usize) -> Result<Vec<Value>, AppError> {
-        self.collect("/api/v1/users/self/todo", &[pair("per_page", "100")], RETRIEVAL_BUDGET).await
+    pub async fn activity_collection(&self, limit: usize) -> Result<Collected, AppError> {
+        self.collect_until("/api/v1/users/self/activity_stream", &[pair("per_page", "100")], limit, |_| false).await
+    }
+    pub async fn todo_collection(&self, limit: usize) -> Result<Collected, AppError> {
+        self.collect_until("/api/v1/users/self/todo", &[pair("per_page", "100")], limit, |_| false).await
     }
     pub async fn assignment_placement(&self, target: &EntityRef) -> Result<Vec<Value>, AppError> {
         let Some(course_id) = target.course_id.as_deref() else {
@@ -545,8 +558,9 @@ impl CanvasSession {
             });
         }
         if state == "todo" {
-            let values = self.todo_collection(limit.max(50)).await?;
-            let warnings = (values.len() >= RETRIEVAL_BUDGET).then(|| format!("todo: retrieval capped at {RETRIEVAL_BUDGET}")).into_iter().collect();
+            let found = self.todo_collection(limit.max(50)).await?;
+            let warnings = found.capped.then(|| format!("todo: truncated at {} items; narrow the request or raise limit", limit.max(50))).into_iter().collect();
+            let values = found.items;
             let items = values
                 .into_iter()
                 .filter(|value| {
@@ -584,15 +598,16 @@ impl CanvasSession {
             return Ok(SourceSearch { items: result, warnings: Vec::new() });
         }
         if state == "activity" || state == "new" {
-            let activity = self.activity_collection(RETRIEVAL_BUDGET).await?;
-            let todo = self.todo_collection(RETRIEVAL_BUDGET).await?;
+            let activity = self.activity_collection(limit.max(50)).await?;
+            let todo = self.todo_collection(limit.max(50)).await?;
             let mut warnings = Vec::new();
-            if activity.len() >= RETRIEVAL_BUDGET {
-                warnings.push(format!("activity: retrieval capped at {RETRIEVAL_BUDGET}"));
+            if activity.capped {
+                warnings.push(format!("activity: truncated at {} items; narrow the window or raise limit", limit.max(50)));
             }
-            if todo.len() >= RETRIEVAL_BUDGET {
-                warnings.push(format!("todo: retrieval capped at {RETRIEVAL_BUDGET}"));
+            if todo.capped {
+                warnings.push(format!("todo: truncated at {} items; narrow the request or raise limit", limit.max(50)));
             }
+            let (activity, todo) = (activity.items, todo.items);
             let mut result = activity
                 .into_iter()
                 .map(|value| {
@@ -610,8 +625,8 @@ impl CanvasSession {
                     "course_id": value.get("course_id").or_else(|| value.get("context_id")), "due": value.get("due_at").or_else(|| value.get("due")), "data": value
                 })
             }));
+            // Each source is capped on its own above, so a full activity stream cannot crowd out to-dos.
             result.retain(|value| course_scope.is_none_or(|scope| id_matches(value.get("course_id"), scope)));
-            result.truncate(limit);
             return Ok(SourceSearch { items: result, warnings });
         }
         let state = state.to_string();
@@ -996,6 +1011,12 @@ impl CanvasSession {
         self.collect(path, &pairs, limit).await.map(Value::Array)
     }
     async fn collect(&self, path: &str, params: &[(String, String)], limit: usize) -> Result<Vec<Value>, AppError> {
+        self.collect_until(path, params, limit, |_| false).await.map(|collected| collected.items)
+    }
+    /// Page through a list endpoint until `limit` items, the end of the list, or the first item for
+    /// which `is_past_window` is true. `capped` is set only when the limit stopped paging early, which
+    /// means the caller's answer is incomplete. Stopping at the window edge is complete for that window.
+    async fn collect_until(&self, path: &str, params: &[(String, String)], limit: usize, is_past_window: impl Fn(&Value) -> bool) -> Result<Collected, AppError> {
         let mut next = Some(self.build_url(path)?);
         let mut query = Some(params.to_vec());
         let mut values = Vec::new();
@@ -1013,15 +1034,18 @@ impl CanvasSession {
             match page.value {
                 Value::Array(items) => {
                     for item in items {
+                        if is_past_window(&item) {
+                            return Ok(Collected { items: values, capped: false });
+                        }
                         values.push(item);
                         if values.len() >= limit {
-                            return Ok(values);
+                            return Ok(Collected { items: values, capped: true });
                         }
                     }
                 }
                 value => {
                     values.push(value);
-                    return Ok(values);
+                    return Ok(Collected { items: values, capped: false });
                 }
             }
             if page.next.as_ref().is_some_and(|candidate| seen.contains(candidate)) {
@@ -1030,7 +1054,7 @@ impl CanvasSession {
             next = page.next;
             query = None;
         }
-        Ok(values)
+        Ok(Collected { items: values, capped: false })
     }
     async fn get_json(&self, path: &str, params: &[(String, String)]) -> Result<Value, AppError> {
         let page = self.send_url(Method::GET, &self.build_url(path)?, params, None, true).await?;
@@ -1856,7 +1880,7 @@ mod tests {
         assert_eq!(full["unexpected"], "raw");
     }
     #[tokio::test]
-    async fn activity_scope_pagination_and_completeness_at_budget() {
+    async fn activity_read_stops_at_the_requested_limit_and_says_so() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1867,7 +1891,7 @@ mod tests {
                 let size = stream.read(&mut request).await.unwrap();
                 let request = String::from_utf8_lossy(&request[..size]);
                 let (body, link) = if request.contains("activity_stream") {
-                    let items = (0..RETRIEVAL_BUDGET).map(|index| json!({"id":index,"title":"Activity","context_id":10})).collect::<Vec<_>>();
+                    let items = (0..RETRIEVAL_BUDGET).map(|index| json!({"id":index,"title":"Activity","context_id":10,"created_at":"2026-10-09T12:00:00Z"})).collect::<Vec<_>>();
                     (serde_json::to_string(&items).unwrap(), format!("Link: <http://{}/api/v1/users/self/activity_stream?page=2>; rel=\"next\"\r\n", address))
                 } else {
                     (r#"[{"id":"todo-1","title":"To-do","context_id":10}]"#.to_string(), String::new())
@@ -1877,11 +1901,11 @@ mod tests {
             }
         });
         let session = CanvasSession::new(&format!("http://{}", address), "token").unwrap();
-        let source = session.virtual_collection("new", Some("10"), RETRIEVAL_BUDGET + 1, None).await.unwrap();
+        let source = session.virtual_collection("new", Some("10"), 100, None).await.unwrap();
         task.await.unwrap();
-        assert_eq!(source.items.len(), RETRIEVAL_BUDGET + 1);
+        assert_eq!(source.items.iter().filter(|item| item["kind"] == "activity").count(), 100, "activity is capped at the requested limit, not the 5,000 budget");
         assert!(source.items.iter().any(|item| item["kind"] == "todo"));
-        assert!(source.warnings.iter().any(|warning| warning.contains("activity") && warning.contains("capped")));
+        assert!(source.warnings.iter().any(|warning| warning.contains("activity") && warning.contains("truncated at 100")));
         let envelope = OperationResult { text: "activity".into(), data: Value::Array(source.items), artifacts: Vec::new(), warnings: source.warnings, next_action: None }.envelope();
         assert_eq!(envelope.status, crate::model::OutcomeStatus::Partial);
         assert!(envelope.completeness.truncated);
