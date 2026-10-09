@@ -1,58 +1,152 @@
 # Install Canvas for Agents
 
-This bundle contains the Codex plugin, the `school` and `canvas-setup` skills, the shared Rust MCP server, and the hosted deployment files. It intentionally does not contain build output, `.git`, cached dependencies, or credentials.
+There are two ways to run it:
 
-## 1. Install the local command
+- **Local (recommended).** The `canvas` command runs on the student's own computer and the agent starts it as a stdio MCP server. Works with any MCP host that can launch a local command.
+- **Hosted.** A Streamable HTTP server on Vercel for remote clients that cannot launch local commands. Each student signs in with OAuth and enters their own Canvas token on a private Connect page.
 
-Rust 1.88 or newer is required. From the unzipped bundle:
+Before either, confirm your school allows personal access tokens and this kind of integration (see the policy note in the [README](README.md#policy)).
 
-### macOS or Linux
+## 1. Install the `canvas` command
 
-```sh
-cargo install --path . --locked --force
-canvas auth setup
+Requires Rust 1.88 or newer ([rustup.rs](https://rustup.rs)).
+
+```bash
+cargo install --git https://github.com/austinintelligence/Canvas-For-Agents --locked
 ```
 
-### Windows PowerShell
+From a local checkout, use `cargo install --path . --locked` instead.
 
-Use the MSVC Rust toolchain. If Rust is already installed:
+**Windows:** use the MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`). If the build can't find a linker, install Visual Studio Build Tools with the "Desktop development with C++" workload. The command installs as `%USERPROFILE%\.cargo\bin\canvas.exe`; restart your terminal if that folder was just added to `PATH`.
 
-```powershell
-rustup default stable-x86_64-pc-windows-msvc
-cargo install --path . --locked --force
-canvas.exe auth setup
-```
+## 2. Connect your Canvas account
 
-If the build cannot find a linker, install Visual Studio Build Tools with the Desktop development with C++ workload, then rerun the `cargo install` command. Rust installs `canvas.exe` in `%USERPROFILE%\.cargo\bin`; restart PowerShell if that directory was just added to `PATH`.
+1. In Canvas, open **Account → Settings → Approved Integrations → New Access Token**. Labels vary by school. If the option is missing, your school doesn't allow personal tokens and this integration can't be used.
+2. Run:
 
-The setup page is loopback-only and opens with the native browser launcher on macOS, Linux, and Windows. Enter the Canvas URL and token there, never in chat or a file.
+   ```bash
+   canvas auth setup
+   ```
 
-## 2. Install the Codex plugin
+   A loopback-only page opens in your browser. Enter your school's Canvas address (for example `https://school.instructure.com`; a pasted course link also works) and the token. The token is stored in the OS credential vault.
+3. Check it:
 
-For the local Personal marketplace already configured on this computer:
+   ```bash
+   canvas auth status
+   ```
+
+Never paste a token into chat, a file, or a URL. For headless use, `CANVAS_BASE_URL` and `CANVAS_ACCESS_TOKEN` in the MCP server's private environment also work. See [SECURE-CREDENTIALS.md](SECURE-CREDENTIALS.md).
+
+## 3. Add it to your agent
+
+Every host needs the same two values: command `canvas`, argument `mcp`.
+
+> **GUI apps and `PATH`:** desktop apps often don't inherit your shell's `PATH`. If the server fails to start, replace `canvas` with the absolute path from `which canvas` (macOS/Linux) or `where canvas` (Windows).
+
+### Claude Code
+
+As a plugin, which adds the `school` and `canvas-setup` skills and the MCP server:
 
 ```text
-codex plugin add canvas-lms@personal
+/plugin marketplace add austinintelligence/Canvas-For-Agents
+/plugin install canvas-lms@canvas-for-agents
 ```
 
-If you are using another marketplace, add its marketplace first, then install the `canvas-lms` plugin from that marketplace. Restart Codex or open a new task after installation so the skills are reloaded.
+Or the MCP server only:
 
-## 3. Verify
-
-```text
-canvas auth status
+```bash
+claude mcp add --transport stdio canvas -- canvas mcp
 ```
 
-Then ask Codex for a small read-only check, such as “what is due today?” A saved profile proves only local credential setup; the live Canvas result is the separate connectivity check.
+### Claude Desktop
 
-## Hosted ChatGPT Work
+Edit `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`), then fully quit and reopen the app:
 
-The hosted path is separate from the local command. On a trusted machine, use `scripts/deploy-vercel.sh` (or the same steps from WSL/Git Bash on Windows), keep the deployment private, and add its `/mcp` URL to ChatGPT Work with OAuth. Canvas credentials are entered only on the masked Connect page and are stored encrypted per user.
+```json
+{
+  "mcpServers": {
+    "canvas": { "command": "canvas", "args": ["mcp"] }
+  }
+}
+```
 
-## Windows support
+### Cursor
 
-The application uses Windows Credential Manager through `keyring`, `%LOCALAPPDATA%` application data through `directories`, UTF-16-safe atomic file replacement, and `explorer.exe` for browser setup. The CI matrix compiles, tests, and lints Windows alongside macOS and Linux. `scripts/package.ps1` creates the same condensed bundle without requiring a Unix shell.
+`~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project):
 
-## Never archive credentials
+```json
+{
+  "mcpServers": {
+    "canvas": { "command": "canvas", "args": ["mcp"] }
+  }
+}
+```
 
-Do not put `CANVAS_ACCESS_TOKEN`, Canvas cookies, passwords, recovery codes, or hosted encryption keys in a zip. Use `canvas auth setup`, the OS credential vault, or the hosted Connect form. See [SECURE-CREDENTIALS.md](SECURE-CREDENTIALS.md).
+### VS Code (GitHub Copilot agent mode)
+
+`.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "canvas": { "type": "stdio", "command": "canvas", "args": ["mcp"] }
+  }
+}
+```
+
+### OpenAI Codex
+
+Install the bundled plugin from a marketplace that includes this repository (`codex plugin add canvas-lms@<marketplace>`), or add the server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.canvas]
+command = "canvas"
+args = ["mcp"]
+```
+
+### Other MCP hosts
+
+Configure a stdio server with command `canvas` and argument `mcp`. For hosts that support skills, copy `skills/school` and `skills/canvas-setup`. Otherwise the server's built-in instructions and tool descriptions are enough to use it.
+
+## 4. Verify
+
+Ask your agent for a small read-only check such as "What's due today?". It should call `school(intent="profile")` and then a status read. A saved profile proves only that credentials are stored; the live Canvas answer is the real connectivity check. If the agent reports `auth_required`, run `canvas auth setup` again. The running server picks up the new credentials without a restart.
+
+Optional: remember class periods or nicknames so you can say "2nd period" or "bio":
+
+```bash
+canvas remember "AP Biology" --period "2nd period" --alias bio
+```
+
+## Hosted (remote MCP)
+
+Use this only for clients that can't run a local command. Deploy from a trusted computer with Node.js and OpenSSL:
+
+```bash
+./scripts/deploy-vercel.sh
+```
+
+The script links a Vercel project, creates the credential-encryption key (once, as a sensitive variable), provisions Upstash Redis for encrypted per-user state, deploys, and verifies OAuth discovery and the MCP authentication challenge. Optional environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `PUBLIC_BASE_URL` | Public origin if you use a custom domain (default `https://<project>.vercel.app`) |
+| `CANVAS_DEFAULT_BASE_URL` | Pre-fills the Canvas address on the Connect page; set it (even empty) to skip the prompt |
+| `UPSTASH_INTEGRATION_NAME` | Name for the Upstash store (default `canvas-for-agents-state`) |
+
+Add the printed `/mcp` URL to your client as a custom MCP connector with OAuth authentication. The client opens the Connect page, where each student enters their own Canvas address and token. Re-check a deployment at any time with `./scripts/check-hosted.sh https://your-deployment`.
+
+A hosted server cannot read files on the student's device or open their browser, so file submissions and course nicknames are local-only. Keep deployments private to the people they are meant for.
+
+## Packaging
+
+`scripts/package.sh` (macOS/Linux) or `scripts/package.ps1` (Windows) builds a source bundle in `dist/`, runs the tests and `canvas maintain` against the staged copy, and writes SHA-256 checksums. Bundles never contain build output, `.git`, or credentials.
+
+## Uninstall
+
+```bash
+canvas auth logout
+cargo uninstall canvas-lms-agent
+```
+
+Then remove the server from your agent's configuration and revoke the token in Canvas.

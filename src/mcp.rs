@@ -170,18 +170,21 @@ pub(crate) fn tool_result(tool: &str, arguments: &Value, value: Result<crate::mo
             result
         }
         Err(error) => {
-            let message = error.to_string();
-            let mut result = CallToolResult::error(vec![ContentBlock::text(message.clone())]);
-            let classified = classify_error(&error, tool, arguments);
-            let info = ErrorInfo { code: classified.code, retryable: classified.retryable, message };
-            let mut envelope = OperationEnvelope::error(classified.status, info, classified.scope, classified.next_action);
-            if let Some(report) = error.report() {
-                envelope.data = report.clone();
-            }
-            result.structured_content = Some(envelope_value(envelope));
+            let mut result = CallToolResult::error(vec![ContentBlock::text(error.to_string())]);
+            result.structured_content = Some(error_envelope(tool, arguments, &error));
             result
         }
     }
+}
+/// The `canvas.agent.v2` error envelope for a failed call, shared by MCP hosts and `--format json`.
+pub fn error_envelope(tool: &str, arguments: &Value, error: &AppError) -> Value {
+    let classified = classify_error(error, tool, arguments);
+    let info = ErrorInfo { code: classified.code, retryable: classified.retryable, message: error.to_string() };
+    let mut envelope = OperationEnvelope::error(classified.status, info, classified.scope, classified.next_action);
+    if let Some(report) = error.report() {
+        envelope.data = report.clone();
+    }
+    envelope_value(envelope)
 }
 struct ClassifiedError {
     status: OutcomeStatus,

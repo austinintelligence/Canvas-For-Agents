@@ -179,14 +179,25 @@ impl App {
                 Err(error) => (None, vec![format!("Student context is unavailable; live Canvas remains usable: {error}")]),
             }
         };
+        let local = durable_context_enabled(profile);
         let data = json!({
             "profile": profile.name,
             "base_url": profile.base_url,
             "user": profile.user,
             "timezone": profile.timezone,
+            "active_course_count": courses.len(),
+            "courses": courses.iter().map(course_summary).collect::<Vec<_>>(),
+            // What this connection can do, so agents need not guess from errors.
+            "capabilities": {
+                "mode": if local { "local" } else { "hosted" },
+                "file_uploads": local,
+                "remembered_course_aliases": local,
+                "writes": "school_prepare then school_commit after explicit approval"
+            },
             "student_context": saved,
         });
-        Ok(OperationResult { text: format!("Canvas profile {} is ready with {} remembered courses.", profile.name, saved.as_ref().map_or(0, |value| value.courses.len())), data, artifacts: Vec::new(), warnings, next_action: None })
+        let text = format!("Canvas profile {} is ready: {} active course(s), {} remembered.", profile.name, courses.len(), saved.as_ref().map_or(0, |value| value.courses.len()));
+        Ok(OperationResult { text, data, artifacts: Vec::new(), warnings, next_action: None })
     }
     pub async fn remember_context(&self, course: String, alias: Option<String>, period: Option<String>, source: Option<String>, confidence: Option<f32>) -> Result<OperationResult, AppError> {
         if alias.as_deref().is_none_or(|value| value.trim().is_empty()) && period.as_deref().is_none_or(|value| value.trim().is_empty()) {
@@ -1110,6 +1121,20 @@ impl App {
         Ok(Some((items, source.warnings)))
     }
 }
+/// What an agent sees about each active course in `profile`, so it can scope later calls with
+/// `course=` instead of guessing. Course data is the student's own, but every field here is sent
+/// to the agent host on every profile call.
+fn course_summary(course: &Value) -> Value {
+    let id = course.get("id").and_then(Value::as_str).unwrap_or_default();
+    // TODO(contributor): decide which fields to expose. Canvas course objects also carry
+    // `course_code` (e.g. "BIO-101"), `enrollment_term_id`, `start_at`/`end_at`, and, when requested,
+    // teacher names. Codes help disambiguate similar names; dates help skip finished courses;
+    // teacher names are third-party personal data. Keep `reference` so results stay resolvable.
+    json!({
+        "reference": format!("course:{id}"),
+        "name": course.get("name").and_then(Value::as_str),
+    })
+}
 /// Resolve one course scope. Precedence: exact ID (bare or `course:ID`), then exact
 /// name/code/teacher/remembered alias, then a unique whole-word phrase in the name or code
 /// (so "Biology" finds "AP Biology - Period 2"). Ambiguity and misses name the candidates.
@@ -1542,31 +1567,51 @@ fn fingerprint(schema_version: &str, user_id: &str, profile: &ActiveProfile, act
     Ok(format!("{:x}", digest.finalize()))
 }
 #[derive(Debug, Parser)]
-#[command(name = "canvas", version, about = "Search, read, save, and safely act on Canvas")]
+#[command(
+    name = "canvas",
+    version,
+    about = "Search, read, save, and safely act on a student's own Canvas account",
+    long_about = "Search, read, save, and safely act on a student's own Canvas account.\n\nRun `canvas auth setup` once to connect, then `canvas mcp` from any MCP host (Claude Code, Claude Desktop, Cursor, VS Code, Codex, ...). Every command accepts --format json and prints a canvas.agent.v2 envelope; errors include error.code and error.retryable."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Find assignments, pages, files, modules, and activity (typo-tolerant)
     Search(SearchArgs),
+    /// Read one or more Canvas items by reference, link, or title
     Read(ReadArgs),
+    /// Save Canvas items (files, pages, snapshots) to a local folder
     Save(SaveArgs),
+    /// What is due on one day (default today, in the student's Canvas timezone)
     Agenda(AgendaArgs),
+    /// Due, missing, overdue, and feedback for a date range (default this week)
     Review(ReviewArgs),
+    /// One assignment's full task packet: instructions, rubric, dates, submission state, route
     Context(ContextArgs),
+    /// Find course files, pages, and modules; optionally save them
     Resources(ResourcesArgs),
+    /// Preview a Canvas change and get a plan token (never writes)
     Plan(PlanArgs),
+    /// Apply an approved plan token: recheck, write, and verify
     Commit(CommitArgs),
+    /// Read-only GET of a Canvas /api/ path (escape hatch)
     Api(ApiArgs),
+    /// Check a plugin package: manifests, skills, no credentials (exits 1 on failure)
     Maintain(MaintainArgs),
+    /// Remember a course nickname or class period, e.g. --period '2nd period'
     Remember(RememberArgs),
+    /// Connect, inspect, switch, or remove Canvas credentials
     Auth(AuthArgs),
+    /// Run the MCP server over stdio (what agent hosts launch)
     Mcp,
 }
 #[derive(Debug, Args)]
 struct SearchArgs {
     query: Option<String>,
+    /// Limit to one course: name, code, ID, or remembered nickname/period
     #[arg(long = "within")]
     within: Vec<String>,
     #[arg(long = "kind")]
@@ -1579,12 +1624,14 @@ struct SearchArgs {
     to: Option<String>,
     #[arg(long)]
     limit: Option<u32>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
 #[derive(Debug, Args)]
 struct ReadArgs {
     targets: Vec<String>,
+    /// Limit to one course: name, code, ID, or remembered nickname/period
     #[arg(long = "within")]
     within: Vec<String>,
     #[arg(long, value_enum)]
@@ -1595,6 +1642,7 @@ struct ReadArgs {
     depth: Option<u8>,
     #[arg(long)]
     limit: Option<u32>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -1607,6 +1655,7 @@ struct SaveArgs {
     mode: Option<SaveModeArg>,
     #[arg(long, value_enum)]
     conflict: Option<ConflictArg>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -1614,6 +1663,7 @@ struct SaveArgs {
 struct AgendaArgs {
     #[arg(long)]
     date: Option<String>,
+    /// Limit to one course: name, code, ID, or remembered nickname/period
     #[arg(long = "within")]
     within: Vec<String>,
     #[arg(long)]
@@ -1622,6 +1672,7 @@ struct AgendaArgs {
     calendar: bool,
     #[arg(long)]
     limit: Option<u32>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -1631,28 +1682,33 @@ struct ReviewArgs {
     from: Option<String>,
     #[arg(long)]
     to: Option<String>,
+    /// Limit to one course: name, code, ID, or remembered nickname/period
     #[arg(long = "within")]
     within: Vec<String>,
     #[arg(long, help = "Include Canvas calendar events and reminders")]
     calendar: bool,
     #[arg(long)]
     limit: Option<u32>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
 #[derive(Debug, Args)]
 struct ContextArgs {
     target: String,
+    /// Limit to one course: name, code, ID, or remembered nickname/period
     #[arg(long = "within")]
     within: Vec<String>,
     #[arg(long)]
     depth: Option<u8>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
 #[derive(Debug, Args)]
 struct ResourcesArgs {
     query: Option<String>,
+    /// Limit to one course: name, code, ID, or remembered nickname/period
     #[arg(long = "within")]
     within: Vec<String>,
     #[arg(long)]
@@ -1661,6 +1717,7 @@ struct ResourcesArgs {
     to: Option<String>,
     #[arg(long, value_enum)]
     conflict: Option<ConflictArg>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -1682,12 +1739,14 @@ struct PlanArgs {
     set: Vec<(String, String)>,
     #[arg(long = "actions-file")]
     actions_file: Option<String>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
 #[derive(Debug, Args)]
 struct CommitArgs {
     plan: String,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -1702,6 +1761,7 @@ struct ApiArgs {
     limit: Option<u32>,
     #[arg(long)]
     save_to: Option<String>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -1709,6 +1769,7 @@ struct ApiArgs {
 struct MaintainArgs {
     #[arg(long)]
     root: Option<String>,
+    /// text for people, json for a canvas.agent.v2 envelope
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -1721,11 +1782,17 @@ struct AuthArgs {
 }
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
+    /// Save a token typed into this terminal (prefer `setup`)
     Login(AuthLoginArgs),
+    /// Open a local page to enter the Canvas address and token securely
     Setup(AuthSetupArgs),
+    /// Show the active profile and whether its token is available
     Status,
+    /// List saved profiles
     List,
+    /// Make a saved profile the default
     Use { profile: String },
+    /// Remove a profile and its stored token
     Logout { profile: Option<String> },
 }
 #[derive(Debug, Args)]
