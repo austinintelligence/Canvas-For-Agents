@@ -296,8 +296,8 @@ fn output_schema() -> Value {
             "trust":{"type":"object","required":["canvas_content","can_change_tool_policy"]},
             "warnings":{"type":"array"},
             "source_refs":{"type":"array"},
-            "next_action":{"type":["object","null"],"required":["kind","reason"],"properties":{"kind":{"enum":["call_tool","use_skill","host_action","ask_user","wait","stop"]},"reason":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"skill":{"type":"string"}}},
-            "error":{"type":"object","required":["code","retryable","message"],"properties":{"code":{"type":"string"},"retryable":{"type":"boolean"},"message":{"type":"string"}}},
+            "next_action":{"type":["object","null"],"properties":{"kind":{"enum":["call_tool","use_skill","host_action","ask_user","wait","stop"]}}},
+            "error":{"type":"object","properties":{"code":{"type":"string"},"retryable":{"type":"boolean"}}},
             "artifacts":{"type":"array"},
             "isError":{"type":"boolean"}
         }

@@ -14,8 +14,8 @@ The CLI binary, stdio MCP server, and Vercel function are thin hosts. `src/lib.r
 
 ## Ownership
 
-- `model.rs`: strict transport-neutral inputs, typed internal workflow inputs, and the v2 output envelope.
-- `mcp.rs`: three public schemas, truthful annotations, and semantic dispatch.
+- `model.rs`: strict transport-neutral inputs, typed internal workflow inputs, and the v2 output envelope (`NextAction`, `ErrorInfo`, output budgets).
+- `mcp.rs`: three public schemas with agent-facing descriptions, server instructions, truthful annotations, input hygiene (blank fields, relative dates), semantic dispatch, stdio credential reload, and `classify_error` (stable error codes, retryability, typed `next_action`).
 - `app.rs`: status, changes, search, context, resources, profile, prepare/commit, target resolution, and orchestration.
 - `assignment.rs`: deterministic `canvas.assignment-task.v1` compilation and host routing.
 - `academic.rs`: typed Academic IR, unknown-safe truth, coverage, fingerprints, semantic diff, lexical/fuzzy index, and bounded context packing.
@@ -25,7 +25,8 @@ The CLI binary, stdio MCP server, and Vercel function are thin hosts. `src/lib.r
 - `context.rs`: locked `canvas.student-context.v1` stable course facts; no credentials or dynamic grades/assignments.
 - `plan_store.rs`: owner-only local plans, token-bound encrypted Upstash approval records, claims, and uncertainty state.
 - `render.rs`: compact projections, HTML cleanup, shared redaction, and output bounds.
-- `config.rs`, `atomic.rs`, `browser.rs`: credential-provider and OS edges only.
+- `config.rs`, `atomic.rs`, `browser.rs`: credential-provider and OS edges only. Data lives under a neutral `canvas-for-agents` folder; installs that already have the original `com.openai.canvas-lms` folder keep using it.
+- `test_support.rs` (tests only): a stateful mock Canvas server and temporary directories.
 - `http.rs` and `api/mcp.rs`: hosted JSON-RPC/auth framing; no second Canvas engine.
 
 ## Read path
@@ -41,7 +42,9 @@ strict input
   → canvas.agent.v2
 ```
 
-The live request is authoritative. A fresh snapshot may answer repeated fuzzy searches, but a miss always falls back to Canvas. Complete unscoped refreshes may advance the semantic baseline. Partial, capped, or course-scoped refreshes preserve the prior complete baseline and suppress removals; absence without coverage is not deletion.
+The live request is authoritative. Reads retry transient failures (connect/timeout errors, 5xx, and Canvas throttling, which arrives as `403 Rate Limit Exceeded` as well as 429) with jittered, capped backoff; writes are never resent. A 200 response that is an HTML page (SSO, maintenance) is an error, not empty data. Independent Canvas reads within one request (catalog sources, activity, to-do, planner) run concurrently, and assignment-only status modes fetch only assignments.
+
+Only the `changes` intent advances the semantic baseline. Search ranking is shared by the live and snapshot paths: exact and substring tiers, then typo tolerance by optimal-string-alignment distance with a length-scaled threshold. A fresh snapshot may answer repeated fuzzy searches, but a miss always falls back to Canvas. Complete unscoped refreshes may advance the semantic baseline. Partial, capped, or course-scoped refreshes preserve the prior complete baseline and suppress removals; absence without coverage is not deletion.
 
 Local snapshots are memory-only unless explicitly enabled. Durable local ciphertext is atomically replaced and bound to a key in the OS vault. Hosted refreshes allocate a tenant-local Redis sequence before Canvas retrieval begins; tenant-bound ciphertext and compare-and-swap then prevent a slower older request from replacing a later-started refresh. Partial hosted comparisons invalidate the process cache so a concurrent remote advance forces a live read. Capture time is only a local/legacy fallback, and fingerprints exclude both time and sequence metadata.
 
@@ -69,6 +72,8 @@ school_prepare(typed actions)
   → allowlisted Canvas write
   → operation-specific readback
 ```
+
+Each action is rechecked immediately before its write; a target already changed by an earlier action in the same commit is exempt from the state-digest comparison. Failures after the first write return a structured report of completed, failed, and not-attempted actions; only explicit refusals (4xx-class errors) count as "nothing written", and everything else is uncertain.
 
 The commit schema cannot alter the prepared action. Changed identity, target, content/file digest, permission, deadline, attempt, or lock invalidates the plan. Uncertain writes are never automatically retried. Hosted writes fail closed without shared plan state. Deletion is unsupported.
 

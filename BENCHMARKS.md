@@ -10,16 +10,26 @@ wc -c target/release/canvas
 find src skills -type f -print0 | xargs -0 wc -lc
 ```
 
-For MCP discovery size, send `initialize`, `notifications/initialized`, and `tools/list` JSON-RPC messages to the release binary and count the `tools/list` response bytes. `benchmarks/requests.jsonl` records representative one-call requests across `school` and `school_commit`. Canvas network-call counts vary by workflow and pagination; do not convert fixture expectations into API-request claims.
+For MCP discovery size, send `initialize`, `notifications/initialized`, and `tools/list` JSON-RPC messages to the binary and count the `tools/list` response bytes. Canvas network-call counts vary by workflow and pagination; do not convert fixture expectations into API-request claims.
+
+Discovery size, measured 2026-10-09 on macOS with a debug build (identical JSON in release):
+
+| Revision | `tools/list` bytes | Server instructions (chars) |
+|---|---:|---:|
+| 1.0.0 (`0d61256`) | 5,571 | 241 |
+| 1.1.0 | 8,653 | 883 |
+
+The increase is per-parameter guidance (which intent uses each field, accepted date and reference formats, allowlisted update fields) and the typed `next_action`/`error` output fields. It costs roughly 750 tokens per session on hosts that load full tool definitions, in exchange for fewer malformed calls and recovery round trips. Remeasure when schemas change.
 
 Record exact commands, platform, revision/package version, and raw values when publishing results. Never round a comparison into a marketing percentage.
 
 ## Credential-free architecture evaluator
 
-`cargo run --release --features eval --bin canvas-eval -- --format markdown` runs 60 cases and
-their 48 paraphrases through six architecture simulators. The corpus lives in
-`benchmarks/cases.jsonl`; synthetic before/after snapshots and 12 replay-overlay
-scenarios live in `benchmarks/fixtures/`.
+`cargo run --release --features eval --bin canvas-eval -- --format markdown --cases <cases.jsonl> --fixtures <dir>` runs 60 cases and
+their 48 paraphrases through six architecture simulators. **The corpus is not bundled with this repository.** It expects
+`cases.jsonl` plus `before.json`, `after.json`, and `scenarios.json` in the fixtures directory (defaults: `benchmarks/cases.jsonl`
+and `benchmarks/fixtures/`). Without them the binary explains what is missing and exits 3, which is distinct from the
+quality-gate exit status 2.
 
 The candidate boundary contains only the student's utterance, clock, timezone,
 and action policy. All candidates share one deterministic utterance-only

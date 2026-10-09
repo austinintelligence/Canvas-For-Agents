@@ -12,6 +12,9 @@ Status: frozen for 1.0. Reopen only when evidence breaks an invariant.
 - Exact reference/URL resolution before fuzzy search.
 - Prepare → fresh approval → commit → readback for every mutation.
 - Local device work at the host edge; no remote filesystem theater.
+- Machine-actionable results: every envelope may carry a typed `next_action`, and every failure a stable `error.code` with `retryable`. Commit failures are never advertised as retryable.
+- Host neutrality: skills, manifests, and server instructions name no specific person, school, model, or agent host. Claude Code and Codex manifests ship side by side; any MCP host can use `.mcp.json`.
+- One data namespace (`canvas-for-agents`) with a read-through fallback to the original folder so upgrades never strand saved state.
 
 ## Rejected
 
@@ -26,6 +29,9 @@ Status: frozen for 1.0. Reopen only when evidence breaks an invariant.
 | Universal LMS abstraction | Flattens Canvas semantics before the contract is stable. |
 | Backend LLM routing | Adds latency, cost, nondeterminism, and another data processor. |
 | A second public assignment tool | The existing context intent already owns the read path. |
+| Automatic commit retries | A write that may have landed must be read back, not repeated. |
+| Advancing the change baseline on every read | Marks changes as seen without ever showing them. |
+| Model- or host-specific routing in skills | Ties a portable capability to one vendor's model names. |
 
 ## Non-negotiable invariants
 
