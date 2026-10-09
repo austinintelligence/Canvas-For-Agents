@@ -1127,6 +1127,7 @@ impl App {
     }
 }
 /// A course whose end date or concluded state has passed; hidden from `profile` unless `include_past`.
+const MAX_TEACHERS_SHOWN: usize = 5;
 fn course_has_ended(course: &Value) -> bool {
     let ended = |key: &str| course.get(key).and_then(Value::as_str).and_then(|value| DateTime::parse_from_rfc3339(value).ok()).is_some_and(|end| end < Utc::now());
     course.get("workflow_state").and_then(Value::as_str) == Some("completed") || course.get("concluded").and_then(Value::as_bool) == Some(true) || ended("end_at")
@@ -1135,11 +1136,15 @@ fn course_has_ended(course: &Value) -> bool {
 fn course_summary(course: &Value) -> Value {
     let id = course.get("id").and_then(Value::as_str).unwrap_or_default();
     let teachers = course.get("teachers").and_then(Value::as_array).into_iter().flatten().filter_map(|teacher| teacher.get("display_name").or_else(|| teacher.get("name")).and_then(Value::as_str)).map(|name| render::compact_text(name, 80)).collect::<Vec<_>>();
+    // Shared or template courses can list hundreds of teacher-role users; keep the first few.
+    let teacher_total = teachers.len();
+    let teachers = teachers.into_iter().take(MAX_TEACHERS_SHOWN).collect::<Vec<_>>();
     json!({
         "reference": format!("course:{id}"),
         "name": course.get("name").and_then(Value::as_str),
         "code": course.get("course_code").and_then(Value::as_str),
         "teachers": teachers,
+        "teachers_total": (teacher_total > MAX_TEACHERS_SHOWN).then_some(teacher_total),
         "start_at": course.get("start_at").and_then(Value::as_str),
         "end_at": course.get("end_at").and_then(Value::as_str),
     })
@@ -2253,6 +2258,9 @@ mod tests {
         let current = json!({"id":"2","name":"Biology","course_code":"BIO-101","teachers":[{"display_name":"Ms. Rivera"}]});
         assert!(course_has_ended(&old) && !course_has_ended(&current));
         assert!(course_has_ended(&json!({"id":"3","workflow_state":"completed"})));
+        let crowded = json!({"id":"9","teachers":(0..200).map(|n| json!({"display_name": format!("T{n}")})).collect::<Vec<_>>()});
+        let crowded = course_summary(&crowded);
+        assert_eq!((crowded["teachers"].as_array().map(Vec::len), crowded["teachers_total"].as_u64()), (Some(5), Some(200)));
         let summary = course_summary(&current);
         assert_eq!((summary["code"].as_str(), summary["teachers"][0].as_str()), (Some("BIO-101"), Some("Ms. Rivera")));
     }

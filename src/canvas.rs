@@ -1365,6 +1365,9 @@ fn session_status_error(status: StatusCode) -> AppError {
 fn optional_source(result: Result<Vec<Value>, AppError>, course_title: &str, source: &str, warnings: &mut Vec<String>) -> Result<Vec<Value>, AppError> {
     match result {
         Ok(values) => Ok(values),
+        // A tab the teacher turned off (Files, Pages, ...) answers 403/404 every time. That is a definite
+        // "this course has none", not missing evidence, so it must not mark every result partial.
+        Err(AppError::PermissionDenied(_) | AppError::NotFound(_)) => Ok(Vec::new()),
         Err(error) if is_optional_source_error(&error) => {
             warnings.push(format!("{}: {} could not be read ({})", course_title, source, error));
             Ok(Vec::new())
@@ -1533,6 +1536,15 @@ pub(crate) fn profile_today(timezone: Option<&str>) -> NaiveDate {
 mod tests {
     use super::*;
     use crate::test_support::{MockResponse, mock_canvas};
+    #[test]
+    fn disabled_course_tabs_are_empty_not_incomplete() {
+        let mut warnings = Vec::new();
+        assert!(optional_source(Err(AppError::PermissionDenied("x".into())), "Course", "files", &mut warnings).unwrap().is_empty());
+        assert!(optional_source(Err(AppError::NotFound("x".into())), "Course", "pages", &mut warnings).unwrap().is_empty());
+        assert!(warnings.is_empty(), "a turned-off tab is a definite answer");
+        optional_source(Err(AppError::RateLimited), "Course", "files", &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 1, "throttling is still missing evidence");
+    }
     #[tokio::test]
     async fn canvas_401_distinguishes_dead_tokens_from_permission_failures() {
         let (base, task) = mock_canvas(move |_, path, _| {
