@@ -202,7 +202,8 @@ fn route(object: Option<&serde_json::Map<String, Value>>, types: &[String], exte
         RouteMode::AssessmentHelp
     } else if has("external_tool") {
         RouteMode::ExternalTemplate
-    } else if has("online_text_entry") {
+    } else if has("online_text_entry") || has("discussion_topic") {
+        // A graded discussion's deliverable is a text post (made with op=reply on the discussion).
         RouteMode::CanvasText
     } else if has("online_url") {
         RouteMode::Url
@@ -318,6 +319,12 @@ fn id(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graded_discussions_route_to_a_text_draft() {
+        let resolved = EntityRef { kind: "assignment".into(), id: "6".into(), course_id: Some("1".into()), title: "Week 3 discussion".into(), endpoint: "/api/v1/courses/1/assignments/6".into() };
+        let task = compile(&serde_json::json!({"id":"6","name":"Week 3 discussion","description":"Reply to two classmates.","submission_types":["discussion_topic"]}), &resolved, None);
+        assert_eq!(task.route.mode, RouteMode::CanvasText);
+    }
     #[test]
     fn files_linked_in_instructions_become_stable_resources() {
         let html = r#"<p>Fill in the <a href="/courses/1/files/77/download?verifier=secret" data-api-endpoint="/api/v1/courses/1/files/77">Lab worksheet.pdf</a> and read <a href="https://example.com/article">this</a>.</p>"#;
