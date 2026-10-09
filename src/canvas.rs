@@ -75,7 +75,7 @@ impl CanvasSession {
         parsed.set_fragment(None);
         let base_url = parsed.to_string().trim_end_matches('/').to_string();
         let origin = parsed.clone();
-        let http = Client::builder().timeout(Duration::from_secs(45)).redirect(same_origin_redirect_policy(origin)).build()?;
+        let http = Client::builder().timeout(Duration::from_secs(45)).connect_timeout(Duration::from_secs(10)).redirect(same_origin_redirect_policy(origin)).build()?;
         Ok(Self {
             http,
             base_url,
@@ -99,7 +99,7 @@ impl CanvasSession {
         let addresses = validate_transfer_url(&origin, false, false).await?;
         session.allow_private_origin = false;
         session.pinned_origin_addresses = Some(Arc::from(addresses.clone().into_boxed_slice()));
-        session.http = Client::builder().timeout(Duration::from_secs(45)).resolve_to_addrs(&session.host, &addresses).redirect(same_origin_redirect_policy(origin)).build()?;
+        session.http = Client::builder().timeout(Duration::from_secs(45)).connect_timeout(Duration::from_secs(10)).no_proxy().resolve_to_addrs(&session.host, &addresses).redirect(same_origin_redirect_policy(origin)).build()?;
         Ok(session)
     }
     pub fn base_url(&self) -> &str {
@@ -650,6 +650,7 @@ impl CanvasSession {
         let mut params = vec![pair("include[]", "submission")];
         if target.kind == "assignment" && matches!(view, View::Context | View::Full) {
             params.push(pair("include[]", "rubric"));
+            params.push(pair("include[]", "can_submit"));
         }
         let mut value = self.get_json(&target.endpoint, &params).await?;
         if target.kind == "course" && matches!(view, View::Context | View::Full) && depth > 0 {
@@ -754,7 +755,7 @@ impl CanvasSession {
             "update" => {}
             _ => {}
         }
-        let params = if matches!(op.as_str(), "submit" | "upload") { vec![pair("include[]", "submission")] } else { Vec::new() };
+        let params = if matches!(op.as_str(), "submit" | "upload") { vec![pair("include[]", "submission"), pair("include[]", "can_submit")] } else { Vec::new() };
         let current = self.get_json(&target.endpoint, &params).await?;
         if current.get("locked_for_user").and_then(Value::as_bool) == Some(true) {
             return Err(AppError::Locked(target.title.clone()));
@@ -829,10 +830,22 @@ impl CanvasSession {
     }
     pub async fn read_after_write(&self, action: &PlannedAction, response: &Value) -> Result<Value, AppError> {
         match action.input.op.to_ascii_lowercase().as_str() {
-            "comment" | "post" | "reply" => self.collect(&format!("{}/entries", action.target.endpoint), &[], 100).await.map(Value::Array),
+            "comment" | "post" | "reply" => self.collect(&format!("{}/entries", action.target.endpoint), &[pair("per_page", "100")], 100).await.map(Value::Array),
             "message" => {
-                let id = json_id(response.get("id")).ok_or_else(|| AppError::StateUncertain("Canvas returned no conversation identity for readback".to_string()))?;
-                self.get_json(&format!("/api/v1/conversations/{id}"), &[]).await
+                // Canvas answers with an array: one conversation per recipient unless it is a group conversation.
+                let receipts = match response {
+                    Value::Array(items) => items.iter().collect::<Vec<_>>(),
+                    other => vec![other],
+                };
+                let ids = receipts.iter().filter_map(|receipt| json_id(receipt.get("id"))).collect::<Vec<_>>();
+                if ids.is_empty() {
+                    return Err(AppError::StateUncertain("Canvas returned no conversation identity for readback".to_string()));
+                }
+                let mut readbacks = Vec::with_capacity(ids.len());
+                for id in ids.iter().take(50) {
+                    readbacks.push(self.get_json(&format!("/api/v1/conversations/{id}"), &[]).await?);
+                }
+                Ok(Value::Array(readbacks))
             }
             "upload" => {
                 let id = json_id(response.get("file_id")).ok_or_else(|| AppError::StateUncertain("Canvas returned no file identity for readback".to_string()))?;
@@ -952,9 +965,16 @@ impl CanvasSession {
             validate_transfer_url(url, allow_local, false).await?
         };
         let host = url.host_str().ok_or_else(|| AppError::InvalidInput("Canvas returned an unsafe transfer address".to_string()))?;
-        Client::builder().timeout(Duration::from_secs(120)).resolve_to_addrs(host, &addresses).redirect(reqwest::redirect::Policy::none()).build().map_err(AppError::from)
+        // Large files on slow links need progress-based timeouts, not a fixed wall clock.
+        let builder = Client::builder().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).resolve_to_addrs(host, &addresses).redirect(reqwest::redirect::Policy::none());
+        let builder = if self.pinned_origin_addresses.is_some() { builder.no_proxy() } else { builder };
+        builder.build().map_err(AppError::from)
     }
     pub async fn read_api(&self, path: &str, params: &BTreeMap<String, String>, limit: usize) -> Result<Value, AppError> {
+        // Check the normalized URL, not the raw string: `/api/v1/../../login` would otherwise escape.
+        if !Url::parse(&self.build_url(path)?)?.path().starts_with("/api/") {
+            return Err(AppError::InvalidInput("raw reads are limited to Canvas /api/ paths".to_string()));
+        }
         let pairs = params.iter().map(|(key, value)| (key.clone(), value.clone())).collect::<Vec<_>>();
         self.collect(path, &pairs, limit).await.map(Value::Array)
     }
@@ -1012,34 +1032,52 @@ impl CanvasSession {
             if let Some(form) = form {
                 request = request.form(form);
             }
-            let response = request.send().await?;
+            let response = match request.send().await {
+                Ok(response) => response,
+                // Idempotent reads survive transient connection failures; writes are never resent.
+                Err(error) if read_only && attempt < MAX_READ_RETRIES && (error.is_connect() || error.is_timeout()) => {
+                    tokio::time::sleep(retry_delay(attempt, None)).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let status = response.status();
             let headers = response.headers().clone();
             let retry_after = headers.get("retry-after").and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
             let next = headers.get("link").and_then(|value| value.to_str().ok()).and_then(render::next_link).map(|value| self.build_url(&value)).transpose()?;
             let value = parse_body(response, status.is_success()).await?;
             if status.is_success() {
+                if read_only && matches!(value, Value::String(_)) {
+                    return Err(AppError::Http { status: 502, message: "Canvas returned a web page instead of API data (often a login, single sign-on, or maintenance page).".to_string() });
+                }
                 return Ok(Page { value, next });
             }
-            if read_only && matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) && attempt < 2 {
-                let wait = retry_after.unwrap_or(2_u64.saturating_pow(attempt).min(20));
-                tokio::time::sleep(Duration::from_secs(wait.min(30))).await;
+            let rate_limited = status == StatusCode::TOO_MANY_REQUESTS || (status == StatusCode::FORBIDDEN && is_rate_limit_rejection(&headers, &value));
+            if read_only && (rate_limited || matches!(status, StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)) && attempt < MAX_READ_RETRIES {
+                tokio::time::sleep(retry_delay(attempt, retry_after)).await;
                 attempt += 1;
                 continue;
+            }
+            if rate_limited {
+                return Err(AppError::RateLimited);
             }
             let safe_value = render::normalize_value(value);
             let message = safe_value.get("errors").and_then(Value::as_array).and_then(|errors| errors.first()).and_then(|error| error.get("message")).and_then(Value::as_str).or_else(|| safe_value.get("message").and_then(Value::as_str)).or_else(|| safe_value.as_str()).unwrap_or("Canvas did not accept the request").to_string();
             let message = render::compact_text(&message, 2_000);
             return Err(match status {
-                StatusCode::UNAUTHORIZED => AppError::Unauthenticated,
+                StatusCode::UNAUTHORIZED => AppError::TokenRejected,
                 StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
                 StatusCode::NOT_FOUND => AppError::NotFound(message),
-                StatusCode::TOO_MANY_REQUESTS => AppError::RateLimited,
                 _ => AppError::Http { status: status.as_u16(), message },
             });
         }
     }
     fn build_url(&self, path: &str) -> Result<String, AppError> {
+        let raw_path = path.split(['?', '#']).next().unwrap_or(path);
+        if raw_path.split(['/', '\\']).any(|segment| matches!(segment, "." | "..")) || raw_path.to_ascii_lowercase().contains("%2e") {
+            return Err(AppError::Config("Canvas returned an unsafe path.".to_string()));
+        }
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             Url::parse(path)?
         } else {
@@ -1054,9 +1092,6 @@ impl CanvasSession {
         }
         if has_credential_query(&url) || url.fragment().is_some() {
             return Err(AppError::Config("Canvas returned a link with credential fields.".to_string()));
-        }
-        if url.path_segments().is_some_and(|mut segments| segments.any(|segment| segment == "..")) {
-            return Err(AppError::Config("Canvas returned an unsafe path.".to_string()));
         }
         Ok(url.to_string())
     }
@@ -1222,6 +1257,18 @@ fn readiness_gate(current: &Value, target: &EntityRef, action: &ActionInput) -> 
     }
     Ok(())
 }
+const MAX_READ_RETRIES: u32 = 3;
+/// Exponential backoff with jitter, honoring Retry-After but capped so hosted calls fit their deadline.
+fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
+    let base = retry_after.map_or_else(|| Duration::from_millis(500 * 2_u64.saturating_pow(attempt)), Duration::from_secs);
+    let jitter = Duration::from_millis((Uuid::new_v4().as_u128() % 400) as u64);
+    (base + jitter).min(Duration::from_secs(10))
+}
+/// Canvas throttles with `403 Forbidden (Rate Limit Exceeded)` rather than 429.
+fn is_rate_limit_rejection(headers: &reqwest::header::HeaderMap, body: &Value) -> bool {
+    let exhausted = headers.get("x-rate-limit-remaining").and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<f64>().ok()).is_some_and(|remaining| remaining <= 0.0);
+    exhausted || body.to_string().to_ascii_lowercase().contains("rate limit exceeded")
+}
 async fn parse_body(response: reqwest::Response, success: bool) -> Result<Value, AppError> {
     let limit = if success { MAX_RESPONSE_BODY_BYTES } else { MAX_ERROR_BODY_BYTES };
     parse_body_with_limit(response, limit).await
@@ -1247,7 +1294,13 @@ fn same_origin_redirect_policy(origin: Url) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         let target = attempt.url();
         let same_origin = target.scheme().eq_ignore_ascii_case(origin.scheme()) && target.host_str().zip(origin.host_str()).is_some_and(|(left, right)| left.eq_ignore_ascii_case(right)) && target.port_or_known_default() == origin.port_or_known_default();
-        if same_origin { attempt.follow() } else { attempt.stop() }
+        if attempt.previous().len() >= 5 {
+            attempt.error("Canvas redirected too many times")
+        } else if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
     })
 }
 fn has_credential_query(url: &Url) -> bool {
@@ -1435,6 +1488,74 @@ pub(crate) fn profile_today(timezone: Option<&str>) -> NaiveDate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{MockResponse, mock_canvas};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn raw_reads_cannot_escape_the_api_prefix() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let (base, task) = mock_canvas(move |_, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            MockResponse::json(200, "[]")
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        for path in ["/api/v1/../../login/session_token", "/api/v1/%2e%2e/%2E%2E/login/session_token", "/api/v1\\..\\..\\login", "/login/session_token"] {
+            assert!(session.read_api(path, &BTreeMap::new(), 10).await.is_err(), "{path} must be rejected");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "rejected paths never reach Canvas with the token");
+        assert!(session.read_api("/api/v1/courses", &BTreeMap::new(), 10).await.is_ok());
+        task.abort();
+    }
+    #[tokio::test]
+    async fn canvas_403_rate_limit_is_retried_then_reported_as_rate_limited() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (base, task) = mock_canvas(move |_, path, _| {
+            let call = seen.fetch_add(1, Ordering::SeqCst);
+            if path.starts_with("/api/v1/always") || call == 0 {
+                return MockResponse::json(403, "403 Forbidden (Rate Limit Exceeded)").header("Retry-After", "0").header("X-Rate-Limit-Remaining", "0.0");
+            }
+            MockResponse::json(200, r#"{"id":"1"}"#)
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        assert_eq!(session.get_json("/api/v1/once", &[]).await.unwrap()["id"], "1", "one throttled read recovers");
+        assert!(matches!(session.get_json("/api/v1/always", &[]).await, Err(AppError::RateLimited)), "persistent throttling is RateLimited, not PermissionDenied");
+        task.abort();
+    }
+    #[tokio::test]
+    async fn html_on_success_and_redirect_loops_fail_instead_of_looking_empty() {
+        let (base, task) = mock_canvas(move |_, path, _| {
+            if path.starts_with("/api/v1/loop") {
+                return MockResponse::json(302, "").header("Location", "/api/v1/loop");
+            }
+            MockResponse::json(200, "<html>Single sign-on</html>")
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        assert!(matches!(session.active_courses(10).await, Err(AppError::Http { status: 502, .. })), "an SSO page is not zero courses");
+        let started = std::time::Instant::now();
+        assert!(session.get_json("/api/v1/loop", &[]).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "redirect loops stop at the hop cap, not the request timeout");
+        task.abort();
+    }
+    #[tokio::test]
+    async fn submission_preflight_requests_can_submit() {
+        let (base, task) = mock_canvas(move |_, path, _| {
+            if path.contains("include%5B%5D=can_submit") || path.contains("include[]=can_submit") {
+                MockResponse::json(200, r#"{"id":"1","name":"Lab","can_submit":true,"submission_types":["online_text_entry"],"submission":{"attempt":0,"workflow_state":"unsubmitted"}}"#)
+            } else {
+                MockResponse::json(200, r#"{"id":"1","name":"Lab","submission_types":["online_text_entry"],"submission":{"attempt":0,"workflow_state":"unsubmitted"}}"#)
+            }
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        let target = EntityRef { kind: "assignment".into(), id: "1".into(), course_id: Some("10".into()), title: "Lab".into(), endpoint: "/api/v1/courses/10/assignments/1".into() };
+        let action = ActionInput { op: "submit".into(), target: target.key(), text: Some("answer".into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() };
+        assert!(session.preflight(&target, &action).await.is_ok(), "real Canvas only returns can_submit when asked");
+        task.abort();
+    }
     use crate::model::OperationResult;
     async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
         use tokio::io::AsyncReadExt;

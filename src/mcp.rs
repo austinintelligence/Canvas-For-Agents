@@ -139,7 +139,11 @@ pub(crate) fn tool_result(tool: &str, arguments: &Value, value: Result<crate::mo
             let mut result = CallToolResult::error(vec![ContentBlock::text(message.clone())]);
             let classified = classify_error(&error, tool, arguments);
             let info = ErrorInfo { code: classified.code, retryable: classified.retryable, message };
-            result.structured_content = Some(envelope_value(OperationEnvelope::error(classified.status, info, classified.scope, classified.next_action)));
+            let mut envelope = OperationEnvelope::error(classified.status, info, classified.scope, classified.next_action);
+            if let Some(report) = error.report() {
+                envelope.data = report.clone();
+            }
+            result.structured_content = Some(envelope_value(envelope));
             result
         }
     }
@@ -158,7 +162,7 @@ fn classify_error(error: &AppError, tool: &str, arguments: &Value) -> Classified
     let wait = |reason: &str| Some(NextAction::wait(reason));
     let reprepare = |reason: &str| Some(NextAction::call_tool("school_prepare", None, reason));
     let (status, code, scope, transient, next_action) = match error {
-        AppError::Unauthenticated => (Blocked, "auth_required", "connection", false, setup()),
+        AppError::Unauthenticated | AppError::TokenRejected => (Blocked, "auth_required", "connection", false, setup()),
         AppError::Config(_) => (Blocked, "config_error", "connection", false, setup()),
         AppError::PermissionDenied(_) => (Blocked, "permission_denied", "canvas", false, Some(NextAction::stop("Canvas does not allow this account to see or change that item. Tell the user; do not work around it."))),
         AppError::NotFound(_) => (NotFound, "not_found", "canvas", false, not_found_action(tool, arguments)),
@@ -174,10 +178,14 @@ fn classify_error(error: &AppError, tool: &str, arguments: &Value) -> Classified
         AppError::Io(_) => (Blocked, "local_file_error", "device", false, None),
         AppError::Json(_) => (Blocked, "invalid_state", "device", false, None),
         AppError::Url(_) => (Blocked, "invalid_url", "request", false, None),
-        AppError::PlanExpired => (Blocked, "plan_expired", "plan", false, reprepare("This plan expired or was already used. Prepare the same actions again and get fresh approval for the new preview.")),
+        AppError::PlanExpired => (Blocked, "plan_expired", "plan", false, reprepare("This plan expired before it was committed, so nothing was written. Prepare the same actions again and get fresh approval for the new preview.")),
+        AppError::PlanConsumed { uncertain: true } => (Unknown, "plan_uncertain", "plan", false, Some(NextAction::call_tool("school", None, "This plan was already committed and may have been applied. Read the target's current state; never re-prepare or commit it blindly."))),
+        AppError::PlanConsumed { uncertain: false } => (Blocked, "plan_consumed", "plan", false, Some(NextAction::call_tool("school", None, "This plan was already committed. Read the target to confirm the result; do not commit it again."))),
         AppError::PlanBusy => (Blocked, "plan_busy", "plan", true, wait("This plan is being committed by another request. Wait for it, then read the target to see the result.")),
         AppError::PlanChanged => (Blocked, "plan_changed", "plan", false, reprepare("Canvas or the file changed since the preview, and nothing was written. Prepare again and get fresh approval.")),
-        AppError::Partial(_) => (Partial, "partial_write", "canvas", false, Some(NextAction::stop("Some actions were applied and verified; the rest were not. Report exactly which, and do not retry this plan."))),
+        AppError::CommitIncomplete { uncertain: true, .. } => (Unknown, "state_uncertain", "canvas", false, Some(NextAction::call_tool("school", None, "One change may have been applied but could not be confirmed. Read the failed target's current state before doing anything else, and never retry this write automatically."))),
+        AppError::CommitIncomplete { report, .. } if report["completed"].as_array().is_some_and(|completed| !completed.is_empty()) => (Partial, "partial_write", "canvas", false, Some(NextAction::stop("Some changes were applied and verified and the rest were not; data lists exactly which. Report that to the user, and do not commit this plan again."))),
+        AppError::CommitIncomplete { .. } => (Blocked, "write_rejected", "canvas", false, Some(NextAction::stop("Canvas refused the change and nothing was written. Report Canvas's reason to the user."))),
         AppError::StateUncertain(_) => (Unknown, "state_uncertain", "canvas", false, Some(NextAction::call_tool("school", None, "Canvas may have applied this change. Read the target's current state before doing anything else, and never retry this write automatically."))),
     };
     // A commit token's state after a failure is subtle (it may already carry a durable

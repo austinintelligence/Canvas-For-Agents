@@ -11,3 +11,6 @@
 .vercel
 .env*
 !.env.example
+
+# Local agent worktrees
+/.claude/worktrees/

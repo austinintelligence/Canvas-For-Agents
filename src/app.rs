@@ -28,8 +28,10 @@ use uuid::Uuid;
 pub enum AppError {
     #[error("Canvas setup problem: {0}")]
     Config(String),
-    #[error("Canvas sign-in is not set up. Run canvas auth login.")]
+    #[error("Canvas is not connected yet. Run `canvas auth setup` on this computer, or connect through your app's Canvas for Agents connector.")]
     Unauthenticated,
+    #[error("Canvas rejected the saved access token; it may have expired or been revoked. Reconnect Canvas with a new token.")]
+    TokenRejected,
     #[error("Canvas would not allow that: {0}")]
     PermissionDenied(String),
     #[error("Canvas could not find that: {0}")]
@@ -62,10 +64,24 @@ pub enum AppError {
     PlanBusy,
     #[error("The approved plan no longer matches Canvas or the local file. Prepare a new plan.")]
     PlanChanged,
-    #[error("Some Canvas changes were made, but the rest could not be completed: {0}")]
-    Partial(String),
+    #[error("{}", plan_consumed_message(*uncertain))]
+    PlanConsumed { uncertain: bool },
+    #[error("{message}")]
+    CommitIncomplete { message: String, uncertain: bool, report: Value },
     #[error("Canvas may have received the change, but its final state could not be confirmed: {0}")]
     StateUncertain(String),
+}
+impl AppError {
+    /// Structured detail an agent needs to report a failure honestly (e.g. which writes landed).
+    pub fn report(&self) -> Option<&Value> {
+        match self {
+            Self::CommitIncomplete { report, .. } => Some(report),
+            _ => None,
+        }
+    }
+}
+fn plan_consumed_message(uncertain: bool) -> &'static str {
+    if uncertain { "This plan was already committed and Canvas may have applied it. Read the target's current state; do not commit or re-prepare it blindly." } else { "This plan was already committed. Read the target's current state instead of committing it again." }
 }
 impl From<reqwest::Error> for AppError {
     fn from(error: reqwest::Error) -> Self {
@@ -607,7 +623,10 @@ impl App {
         let session = self.session()?;
         let profile = self.profile()?;
         let mut record = self.inner.plans.load(&input.plan).await?;
-        if record.committed || record.uncertain || record.expires_at <= now() {
+        if record.committed || record.uncertain {
+            return Err(AppError::PlanConsumed { uncertain: record.uncertain });
+        }
+        if record.expires_at <= now() {
             return Err(AppError::PlanExpired);
         }
         if record.schema_version != "canvas.plan.v2" || record.profile != profile.name || record.base_url != profile.base_url {
@@ -637,49 +656,90 @@ impl App {
         record.uncertain = true;
         self.inner.plans.save(&record).await?;
         let mut completed = Vec::new();
-        for action in &record.actions {
-            let current = session.preflight(&action.target, &action.input).await?;
-            if !same_precondition(&action.before, &current) {
-                return Err(AppError::PlanChanged);
-            }
-            match session.commit_action(action).await {
-                Ok(value) => {
-                    session.clear_caches().await;
-                    self.inner.academic.invalidate();
-                    let readback = match session.read_after_write(action, &value).await {
-                        Ok(readback) => readback,
-                        Err(error) => {
-                            return Err(AppError::StateUncertain(format!("write succeeded but Canvas readback failed: {error}")));
-                        }
-                    };
-                    let verification = verify_postcondition(&action.input, &value, &readback);
-                    if !verification.verified {
-                        return Err(AppError::StateUncertain(verification.scope));
-                    }
-                    completed.push(json!({"target": action.target.key(), "status": "done", "result": render::normalize_value(value), "readback": readback, "verified": true, "verification_scope": verification.scope}));
+        let mut changed_targets = std::collections::BTreeSet::new();
+        for (index, action) in record.actions.iter().enumerate() {
+            match self.commit_step(session, action, changed_targets.contains(&action.target.key())).await {
+                Ok(entry) => {
+                    changed_targets.insert(action.target.key());
+                    completed.push(entry);
                 }
-                Err(error) if completed.is_empty() && is_uncertain_write_error(&error) => {
-                    session.clear_caches().await;
-                    self.inner.academic.invalidate();
-                    return Err(AppError::StateUncertain(error.to_string()));
-                }
-                Err(error) if completed.is_empty() => {
-                    return Err(AppError::StateUncertain(format!("the durable execution tombstone was set before Canvas rejected the request: {error}")));
-                }
-                Err(error) => {
-                    record.committed = true;
-                    record.uncertain = false;
-                    self.inner.plans.save(&record).await?;
-                    let note = if is_uncertain_write_error(&error) { " The next action may have reached Canvas; do not retry this plan." } else { "" };
-                    return Err(AppError::Partial(format!("completed {} action(s); {}{}", completed.len(), error, note)));
-                }
+                Err(failure) => return Err(self.finish_incomplete(&mut record, completed, index, failure).await),
             }
         }
         record.committed = true;
         record.uncertain = false;
-        self.inner.plans.save(&record).await?;
+        let mut warnings = Vec::new();
+        if let Err(error) = self.inner.plans.save(&record).await {
+            // Never turn verified writes into a failure; that would invite a duplicate re-prepare.
+            warnings.push(format!("Every change was applied and verified, but the plan could not be marked committed ({error}). Never commit this plan again."));
+        }
         let text = render::commit_results(&completed);
-        Ok(OperationResult { text, data: Value::Array(completed), artifacts: Vec::new(), warnings: Vec::new(), next_action: None })
+        Ok(OperationResult { text, data: Value::Array(completed), artifacts: Vec::new(), warnings, next_action: None })
+    }
+    /// Recheck, write, and verify one action. The failure says whether Canvas may have been changed.
+    async fn commit_step(&self, session: &CanvasSession, action: &PlannedAction, target_changed_by_this_commit: bool) -> Result<Value, StepFailure> {
+        let current = session.preflight(&action.target, &action.input).await.map_err(|error| StepFailure { error, write: WriteState::NotAttempted })?;
+        // An earlier action in this same commit legitimately changed this target's state digest.
+        if !target_changed_by_this_commit && !same_precondition(&action.before, &current) {
+            return Err(StepFailure { error: AppError::PlanChanged, write: WriteState::NotAttempted });
+        }
+        let value = match session.commit_action(action).await {
+            Ok(value) => value,
+            Err(error) => {
+                let write = if write_definitely_rejected(&error) { WriteState::Rejected } else { WriteState::Uncertain };
+                if write == WriteState::Uncertain {
+                    session.clear_caches().await;
+                    self.inner.academic.invalidate();
+                }
+                return Err(StepFailure { error, write });
+            }
+        };
+        session.clear_caches().await;
+        self.inner.academic.invalidate();
+        let readback = session.read_after_write(action, &value).await.map_err(|error| StepFailure { error: AppError::StateUncertain(format!("Canvas accepted the write but the readback failed: {error}")), write: WriteState::Uncertain })?;
+        let verification = verify_postcondition(&action.input, &value, &readback);
+        if !verification.verified {
+            return Err(StepFailure { error: AppError::StateUncertain(verification.scope), write: WriteState::Uncertain });
+        }
+        Ok(json!({"target": action.target.key(), "op": action.input.op, "status": "done", "result": render::normalize_value(value), "readback": readback, "verified": true, "verification_scope": verification.scope}))
+    }
+    /// Persist the honest plan state after a failed step and describe exactly what landed.
+    async fn finish_incomplete(&self, record: &mut PlanRecord, completed: Vec<Value>, index: usize, failure: StepFailure) -> AppError {
+        if completed.is_empty() && failure.write == WriteState::NotAttempted {
+            // Nothing was sent to Canvas: lift the tombstone so the plan's state is not falsely uncertain.
+            record.uncertain = false;
+            let _ = self.inner.plans.save(record).await;
+            return failure.error;
+        }
+        let plan_state_saved = match failure.write {
+            WriteState::Uncertain => true, // the durable uncertainty marker is already saved
+            WriteState::NotAttempted | WriteState::Rejected => {
+                record.uncertain = false;
+                record.committed = true;
+                self.inner.plans.save(record).await.is_ok()
+            }
+        };
+        let failed = &record.actions[index];
+        let (op, target) = (failed.input.op.as_str(), failed.target.key());
+        let not_attempted = record.actions[index + 1..].iter().map(|action| json!({"target": action.target.key(), "op": action.input.op})).collect::<Vec<_>>();
+        let uncertain = failure.write == WriteState::Uncertain;
+        let done = completed.len();
+        let mut message = match (uncertain, done) {
+            (true, 0) => format!("Canvas may have applied {op} on {target}, but it could not be confirmed: {}", failure.error),
+            (true, _) => format!("{done} change(s) were applied and verified; {op} on {target} may also have been applied but could not be confirmed: {}", failure.error),
+            (false, 0) => format!("Canvas rejected {op} on {target}; nothing was changed: {}", failure.error),
+            (false, _) => format!("{done} change(s) were applied and verified; {op} on {target} was not applied: {}", failure.error),
+        };
+        if !not_attempted.is_empty() {
+            message.push_str(&format!(" {} later action(s) were not attempted.", not_attempted.len()));
+        }
+        let write = match failure.write {
+            WriteState::NotAttempted => "not_attempted",
+            WriteState::Rejected => "rejected",
+            WriteState::Uncertain => "uncertain",
+        };
+        let report = json!({"completed": completed, "failed": {"target": target, "op": op, "write": write, "reason": failure.error.to_string()}, "not_attempted": not_attempted, "plan_state_saved": plan_state_saved});
+        AppError::CommitIncomplete { message, uncertain, report }
     }
     pub async fn api(&self, input: ApiInput) -> Result<OperationResult, AppError> {
         if !input.path.starts_with("/api/") {
@@ -1356,13 +1416,38 @@ fn verify_postcondition(action: &ActionInput, response: &Value, readback: &Value
         return Postcondition { verified: readback.get("published").and_then(Value::as_bool) == Some(true), scope: "published=true readback".to_string() };
     }
     if op == "update" {
-        let fields_match = action.set.iter().all(|(key, expected)| readback.get(key).map(|value| value.to_string().trim_matches('"').to_string()) == Some(expected.clone()));
+        let fields_match = action.set.iter().all(|(key, expected)| readback.get(key).is_some_and(|actual| update_field_matches(key, actual, expected)));
         return Postcondition { verified: fields_match, scope: "allowlisted update fields read back".to_string() };
+    }
+    if op == "message" {
+        let conversations = readback.as_array().map(Vec::as_slice).unwrap_or_default();
+        let verified = !conversations.is_empty() && action.text.as_deref().is_some_and(|expected| conversations.iter().all(|conversation| value_contains_text_field(conversation, expected, &["body"])));
+        return Postcondition { verified, scope: "message text visible in every conversation Canvas created".to_string() };
     }
     let receipt = response.get("id").or_else(|| response.get("file_id")).or_else(|| response.get("submission").and_then(|value| value.get("id")));
     let receipt_verified = receipt.filter(|value| !value.is_null()).is_some_and(|value| value_contains_scalar(readback, value));
     let text_verified = action.text.as_deref().is_some_and(|expected| value_contains_text_field(readback, expected, &["message", "body"]));
     Postcondition { verified: receipt_verified || text_verified, scope: "Canvas receipt identity or exact text visible in readback".to_string() }
+}
+/// Canvas normalizes stored values (numbers as floats, datetimes in UTC, sanitized HTML), so
+/// compare meaning rather than raw text; otherwise a successful update reads back as uncertain.
+fn update_field_matches(key: &str, actual: &Value, expected: &str) -> bool {
+    let expected = expected.trim();
+    let actual_text = match actual {
+        Value::Null => return expected.is_empty(),
+        Value::String(text) => text.trim().to_string(),
+        other => other.to_string(),
+    };
+    if actual_text == expected {
+        return true;
+    }
+    if let (Ok(actual), Ok(expected)) = (actual_text.parse::<f64>(), expected.parse::<f64>()) {
+        return (actual - expected).abs() < 1e-9;
+    }
+    if let (Ok(actual), Ok(expected)) = (DateTime::parse_from_rfc3339(&actual_text), DateTime::parse_from_rfc3339(expected)) {
+        return actual == expected;
+    }
+    key == "description" && render::normalize_name(&render::plain_text(&actual_text)) == render::normalize_name(&render::plain_text(expected))
 }
 fn value_contains_scalar(value: &Value, expected: &Value) -> bool {
     match value {
@@ -1378,8 +1463,22 @@ fn value_contains_text_field(value: &Value, expected: &str, fields: &[&str]) -> 
         _ => false,
     }
 }
-fn is_uncertain_write_error(error: &AppError) -> bool {
-    matches!(error, AppError::Network { .. } | AppError::Http { status: 500..=599, .. } | AppError::RateLimited)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WriteState {
+    /// The write request was never sent.
+    NotAttempted,
+    /// Canvas definitively refused the request; nothing changed.
+    Rejected,
+    /// Canvas may have applied the change.
+    Uncertain,
+}
+struct StepFailure {
+    error: AppError,
+    write: WriteState,
+}
+/// Only explicit refusals prove nothing was written; every other failure is treated as uncertain.
+fn write_definitely_rejected(error: &AppError) -> bool {
+    matches!(error, AppError::Unauthenticated | AppError::TokenRejected | AppError::PermissionDenied(_) | AppError::NotFound(_) | AppError::InvalidInput(_) | AppError::Locked(_) | AppError::Closed(_) | AppError::Unsupported(_)) || matches!(error, AppError::Http { status: 400..=499, .. })
 }
 fn error_message(error: &AppError) -> String {
     let message = error.to_string();
@@ -1912,6 +2011,73 @@ fn escape_html(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{MockResponse, TempDir, mock_canvas};
+    /// Discussion `course:1/discussion:5` whose state digest changes with every reply.
+    /// `fail_second_post` returns that status for the second POST (and records nothing).
+    async fn discussion_commit_fixture(fail_second_post: Option<u16>) -> (App, String, tokio::task::JoinHandle<()>, TempDir) {
+        let entries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, task) = mock_canvas(move |method, path, body| -> MockResponse {
+            let mut entries = entries.lock().unwrap();
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("GET", "/api/v1/users/self/profile") => MockResponse::json(200, r#"{"id":"7","name":"Student"}"#),
+                ("GET", "/api/v1/courses") => MockResponse::json(200, r#"[{"id":"1","name":"Biology"}]"#),
+                ("GET", "/api/v1/courses/1/discussion_topics/5") => MockResponse::json(200, json!({"id":"5","title":"Week 1","discussion_subentry_count":entries.len(),"updated_at":format!("2026-10-01T00:00:0{}Z", entries.len())}).to_string()),
+                ("GET", "/api/v1/courses/1/discussion_topics/5/entries") => MockResponse::json(200, Value::Array(entries.iter().enumerate().map(|(index, message)| json!({"id": format!("e{index}"), "message": message})).collect()).to_string()),
+                ("POST", "/api/v1/courses/1/discussion_topics/5/entries") => {
+                    let attempt = posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 1
+                        && let Some(status) = fail_second_post
+                    {
+                        return MockResponse::json(status, r#"{"errors":[{"message":"no"}]}"#);
+                    }
+                    let message = url::form_urlencoded::parse(body.as_bytes()).find(|(key, _)| key == "message").map(|(_, value)| value.into_owned()).unwrap_or_default();
+                    entries.push(message.clone());
+                    MockResponse::json(200, json!({"id": format!("e{}", entries.len() - 1), "message": message}).to_string())
+                }
+                _ => MockResponse::json(404, r#"{"errors":[{"message":"unexpected"}]}"#),
+            }
+        })
+        .await;
+        let dir = TempDir::new();
+        let profile = ActiveProfile { name: "test".into(), base_url: base, token: "token".into(), user: None, timezone: Some("UTC".into()) };
+        let app = App::from_profile(profile, dir.path().to_path_buf()).unwrap();
+        let actions = ["first reply", "second reply"].map(|text| ActionInput { op: "reply".into(), target: "course:1/discussion:5".into(), text: Some(text.into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() });
+        let prepared = app.plan(PlanInput { actions: actions.to_vec() }).await.expect("prepare");
+        let token = prepared.next_action.and_then(|action| action.arguments).and_then(|arguments| arguments["plan"].as_str().map(ToOwned::to_owned)).expect("prepare names the commit token");
+        (app, token, task, dir)
+    }
+    #[tokio::test]
+    async fn two_writes_to_one_target_commit_without_self_invalidating() {
+        let (app, token, task, _dir) = discussion_commit_fixture(None).await;
+        let result = app.commit(CommitInput { plan: token.clone() }).await.expect("both replies commit");
+        task.abort();
+        assert_eq!(result.data.as_array().map(Vec::len), Some(2));
+        assert!(result.warnings.is_empty());
+        assert!(matches!(app.commit(CommitInput { plan: token }).await, Err(AppError::PlanConsumed { uncertain: false })), "a committed plan is consumed, not 'expired'");
+    }
+    #[tokio::test]
+    async fn rejected_second_write_reports_the_first_as_applied_and_consumes_the_plan() {
+        let (app, token, task, _dir) = discussion_commit_fixture(Some(403)).await;
+        let error = app.commit(CommitInput { plan: token.clone() }).await.expect_err("second reply is refused");
+        task.abort();
+        let AppError::CommitIncomplete { uncertain, report, .. } = &error else { panic!("expected a structured outcome, got {error}") };
+        assert!(!uncertain);
+        assert_eq!(report["completed"].as_array().map(Vec::len), Some(1));
+        assert_eq!(report["failed"]["write"], "rejected");
+        assert!(matches!(app.commit(CommitInput { plan: token }).await, Err(AppError::PlanConsumed { uncertain: false })));
+    }
+    #[tokio::test]
+    async fn uncertain_second_write_keeps_the_plan_uncertain() {
+        let (app, token, task, _dir) = discussion_commit_fixture(Some(502)).await;
+        let error = app.commit(CommitInput { plan: token.clone() }).await.expect_err("second reply is uncertain");
+        task.abort();
+        let AppError::CommitIncomplete { uncertain, report, .. } = &error else { panic!("expected a structured outcome, got {error}") };
+        assert!(uncertain);
+        assert_eq!(report["completed"].as_array().map(Vec::len), Some(1));
+        assert_eq!(report["failed"]["write"], "uncertain");
+        assert!(matches!(app.commit(CommitInput { plan: token }).await, Err(AppError::PlanConsumed { uncertain: true })), "an uncertain plan must never look re-preparable");
+    }
     #[test]
     fn course_scope_accepts_ids_partial_names_and_names_ambiguous_candidates() {
         let courses = [json!({"id":"11","name":"AP Biology - Period 2","course_code":"BIO-AP"}), json!({"id":"12","name":"English 10","course_code":"ENG10"}), json!({"id":"13","name":"English Literature","course_code":"ENGLIT"}), json!({"id":"14","name":"Martial Arts","course_code":"PE"})];
@@ -1951,6 +2117,15 @@ mod tests {
         let action = ActionInput { op: "submit".into(), target: "assignment:2".into(), text: Some("response".into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() };
         let postcondition = verify_postcondition(&action, &json!({"id":"receipt"}), &json!({"submission":{"id":"50","attempt":1,"workflow_state":"submitted"}}));
         assert!(postcondition.verified);
+    }
+    #[test]
+    fn update_verification_tolerates_canvas_normalization() {
+        assert!(update_field_matches("points_possible", &json!(10.0), "10"));
+        assert!(update_field_matches("due_at", &json!("2026-10-10T04:59:00Z"), "2026-10-09T23:59:00-05:00"));
+        assert!(update_field_matches("description", &json!("<p>Read chapter 3</p>"), "Read chapter 3"));
+        assert!(update_field_matches("lock_at", &Value::Null, ""));
+        assert!(!update_field_matches("points_possible", &json!(12.0), "10"));
+        assert!(!update_field_matches("name", &json!("<b>Lab</b>"), "Lab"), "only description is compared as rendered text");
     }
     #[test]
     fn write_receipt_without_matching_readback_is_uncertain() {

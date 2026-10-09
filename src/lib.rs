@@ -15,3 +15,5 @@ pub mod mcp;
 pub mod model;
 mod plan_store;
 pub mod render;
+#[cfg(test)]
+mod test_support;
