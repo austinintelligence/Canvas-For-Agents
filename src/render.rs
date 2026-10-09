@@ -7,24 +7,67 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
+/// HTML to readable text that keeps paragraph, line-break, and list structure.
 pub fn plain_text(html: &str) -> String {
     let html = remove_html_blocks(html);
     if !html.contains('<') {
-        return collapse_whitespace(&html);
+        return tidy_text(&html.replace(['\r', '\n'], BLOCK_BREAK_STR));
     }
-    let document = Html::parse_fragment(&html);
-    let mut text = String::new();
-    for node in document.root_element().text() {
-        let piece = node.trim();
-        if piece.is_empty() {
+    let document = Html::parse_fragment(&mark_block_boundaries(&html));
+    let text = document.root_element().text().collect::<String>();
+    tidy_text(&text)
+}
+/// Private-use sentinel for a block boundary; it survives HTML parsing and whitespace collapsing.
+const BLOCK_BREAK: char = '\u{E000}';
+const BLOCK_BREAK_STR: &str = "\u{E000}";
+/// Insert a block-break sentinel at tags that start or end a visual line.
+fn mark_block_boundaries(html: &str) -> String {
+    const BREAKING: &[&str] = &["br", "p", "div", "li", "ul", "ol", "tr", "table", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "hr", "section", "article", "header", "footer"];
+    let mut output = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        output.push_str(&rest[..start]);
+        let tag = &rest[start + 1..];
+        let closing = tag.starts_with('/');
+        let name = tag.trim_start_matches('/').split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("").to_ascii_lowercase();
+        // Line-level elements break before they open; paragraph-level ones also after they close,
+        // so `</p><p>` leaves a blank line while `</li><li>` does not.
+        const LINE_LEVEL: &[&str] = &["br", "li", "tr", "div", "hr"];
+        if BREAKING.contains(&name.as_str()) && !(closing && LINE_LEVEL.contains(&name.as_str())) {
+            output.push(BLOCK_BREAK);
+            if name == "li" && !closing {
+                output.push_str("- ");
+            }
+        }
+        output.push('<');
+        rest = tag;
+    }
+    output.push_str(rest);
+    output
+}
+/// Collapse runs of whitespace within lines, turn sentinels into newlines, and keep at most one blank line.
+fn tidy_text(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines = Vec::new();
+    let mut blank_run = 0;
+    for line in collapsed.split(BLOCK_BREAK).map(str::trim) {
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run == 1 && !lines.is_empty() {
+                lines.push("");
+            }
             continue;
         }
-        if !text.is_empty() {
-            text.push(' ');
+        if blank_run == 0 && lines.last().is_some_and(|last: &&str| last.is_empty()) {
+            lines.pop();
         }
-        text.push_str(piece);
+        blank_run = 0;
+        lines.push(line);
     }
-    collapse_whitespace(&text)
+    while lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 pub fn compact_text(value: &str, max: usize) -> String {
     truncate(&plain_text(value), max)
@@ -45,7 +88,7 @@ pub fn related_links(html: &str) -> Vec<Value> {
             }
             let label = element.text().collect::<Vec<_>>().join(" ");
             Some(serde_json::json!({
-                "label": collapse_whitespace(&label),
+                "label": scrub_string(&collapse_whitespace(&label)),
                 "url": scrub_string(href)
             }))
         })
@@ -68,7 +111,7 @@ pub fn normalize_value(value: Value) -> Value {
                     && let Some(text) = value.as_str()
                 {
                     let related = related_links(text);
-                    normalized.insert(key, Value::String(plain_text(text)));
+                    normalized.insert(key, Value::String(scrub_string(&plain_text(text))));
                     if !related.is_empty() {
                         normalized.insert("related_links".to_string(), Value::Array(related));
                     }
@@ -351,16 +394,28 @@ pub fn format_value(value: &Value, view: &crate::model::View) -> String {
         other => other.to_string(),
     }
 }
+/// A portable file name: no path separators, Windows-reserved characters or device names,
+/// leading/trailing dots or spaces; bounded to 160 characters while keeping the extension.
 pub fn safe_filename(raw: &str) -> String {
-    let mut name = raw.replace(['/', '\\', ':'], "-").split_whitespace().collect::<Vec<_>>().join(" ");
-    name.retain(|character| !character.is_control());
-    while name.starts_with('.') {
-        name.remove(0);
+    let mut name = raw.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-").split_whitespace().collect::<Vec<_>>().join(" ");
+    name.retain(|character| !character.is_control() && !matches!(character as u32, 0x200B | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF | 0xE0000..=0xE007F));
+    let name = name.trim_matches(|c: char| c == '.' || c == ' ').to_string();
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    let name = if name.is_empty() {
+        "Canvas-item".to_string()
+    } else if reserved {
+        format!("Canvas-{name}")
+    } else {
+        name
+    };
+    const MAX_CHARS: usize = 160;
+    if name.chars().count() <= MAX_CHARS {
+        return name;
     }
-    if name.is_empty() {
-        name = "Canvas-item".to_string();
-    }
-    name.chars().take(160).collect()
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension).filter(|extension| !extension.is_empty() && extension.chars().count() <= 10).map(|extension| format!(".{extension}")).unwrap_or_default();
+    let stem = name.chars().take(MAX_CHARS - extension.chars().count()).collect::<String>();
+    format!("{}{extension}", stem.trim_end_matches(['.', ' ']))
 }
 pub async fn choose_path(root: &Path, name: &str, conflict: &ConflictMode) -> Result<PathBuf, AppError> {
     ensure_safe_destination(root).await?;
@@ -540,7 +595,7 @@ fn collapse_whitespace(value: &str) -> String {
     value.split_whitespace().map(|piece| piece.chars().filter(|character| !character.is_control()).collect::<String>()).filter(|piece| !piece.is_empty()).collect::<Vec<_>>().join(" ")
 }
 fn safe_segment(value: &str) -> bool {
-    !value.is_empty() && value.chars().all(|character| character.is_ascii_alphanumeric() || "-_.~".contains(character))
+    !value.is_empty() && !value.chars().all(|character| character == '.') && value.chars().all(|character| character.is_ascii_alphanumeric() || "-_.~".contains(character))
 }
 fn is_sensitive_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
@@ -563,41 +618,86 @@ fn is_sensitive_key(key: &str) -> bool {
         || key == "blob"
         || matches!(compact.as_str(), "accesstoken" | "refreshtoken" | "clientsecret" | "apikey")
 }
+/// Remove secrets and invisible-text tricks from one string. A lone URL or path is judged
+/// as a whole; prose is scanned token by token so one signed link does not erase the rest.
 pub(crate) fn scrub_string(value: &str) -> String {
-    let value = if value.chars().any(char::is_control) { value.chars().filter(|character| !character.is_control()).collect::<String>() } else { value.to_string() };
+    let value = clean_characters(value);
     let lower = value.to_ascii_lowercase();
-    if lower.contains("/feeds/calendars/") {
+    if lower.contains("/feeds/calendars/") && !value.contains(char::is_whitespace) {
         return "[private calendar feed removed]".to_string();
     }
     if value.split_once(':').is_some_and(|(scheme, rest)| scheme.eq_ignore_ascii_case("bearer") && !rest.trim().is_empty()) || lower.contains("authorization: bearer ") {
         return "[bearer credential removed]".to_string();
     }
-    if !value.starts_with('/') && !lower.contains("://") {
-        if ["token=", "access_token=", "session_token=", "refresh_token=", "client_secret=", "signature=", "x-amz-signature=", "x-goog-signature="].iter().any(|needle| lower.contains(needle)) {
-            return "[credential-bearing text removed]".to_string();
-        }
-        return value;
+    if !value.contains(char::is_whitespace) && (value.starts_with('/') || lower.contains("://")) {
+        return scrub_url_token(&value).unwrap_or(value);
     }
-    let parsed = match url::Url::parse(&value) {
+    let mut output = String::with_capacity(value.len());
+    let mut previous_word = String::new();
+    for piece in value.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end_matches(char::is_whitespace);
+        let spacing = &piece[word.len()..];
+        let core = word.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | '[' | ']' | ',' | ';' | '!' | '.' | '?')).trim_end_matches(':');
+        let core_lower = core.to_ascii_lowercase();
+        let replacement = if core_lower.contains("/feeds/calendars/") {
+            Some("[private calendar feed removed]".to_string())
+        } else if core_lower.contains("://") || (core.starts_with('/') && core.contains('?')) {
+            scrub_url_token(core)
+        } else if looks_like_canvas_token(core) {
+            Some("[Canvas token removed]".to_string())
+        } else if previous_word.eq_ignore_ascii_case("bearer") && core.len() >= 16 {
+            Some("[bearer credential removed]".to_string())
+        } else if has_credential_param(&core_lower) {
+            Some("[credential-bearing text removed]".to_string())
+        } else {
+            None
+        };
+        match replacement {
+            Some(marker) => output.push_str(&word.replacen(core, &marker, 1)),
+            None => output.push_str(word),
+        }
+        output.push_str(spacing);
+        previous_word = core.to_string();
+    }
+    output
+}
+/// Drop control characters (keeping newlines and tabs) and invisible format characters that can
+/// hide instructions from a human reviewer: bidi overrides/isolates, zero-width space, word joiners,
+/// a mid-text BOM, and Unicode tag characters. ZWJ/ZWNJ and LRM/RLM are kept for real scripts.
+fn clean_characters(value: &str) -> String {
+    let hidden = |c: char| matches!(c as u32, 0x200B | 0x2060..=0x2064 | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF | 0xE0000..=0xE007F);
+    if !value.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || hidden(c) || c == '\r') {
+        return value.to_string();
+    }
+    value.replace("\r\n", "\n").chars().map(|c| if c == '\r' { '\n' } else { c }).filter(|&c| !hidden(c) && (!c.is_control() || c == '\n' || c == '\t')).collect()
+}
+const CREDENTIAL_PARAMS: &[&str] = &["token", "access_token", "session_token", "refresh_token", "id_token", "client_secret", "signature", "sig", "verifier", "oauth_signature", "api_key", "apikey", "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential"];
+/// `key=` for a credential key, at a parameter boundary (so `design=` does not match `sig=`).
+fn has_credential_param(lower: &str) -> bool {
+    CREDENTIAL_PARAMS.iter().any(|key| {
+        let needle = format!("{key}=");
+        lower.match_indices(&needle).any(|(index, _)| index == 0 || lower[..index].ends_with(['?', '&', ';', ',', ' ', '(', '#']))
+    })
+}
+/// Canvas personal access tokens look like `<digits>~<long alphanumeric>`.
+fn looks_like_canvas_token(value: &str) -> bool {
+    value.split_once('~').is_some_and(|(prefix, secret)| !prefix.is_empty() && prefix.len() <= 10 && prefix.bytes().all(|b| b.is_ascii_digit()) && secret.len() >= 30 && secret.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+/// `Some(marker)` when a URL or path carries credentials; ordinary fragments like `#heading=h.1` are kept.
+fn scrub_url_token(token: &str) -> Option<String> {
+    let parsed = match url::Url::parse(token) {
         Ok(parsed) => parsed,
-        Err(_) if value.starts_with('/') => match url::Url::parse(&format!("https://canvas.invalid{value}")) {
-            Ok(parsed) => parsed,
-            Err(_) => return value,
-        },
-        Err(_) => return value,
+        Err(_) if token.starts_with('/') => url::Url::parse(&format!("https://canvas.invalid{token}")).ok()?,
+        Err(_) => return None,
     };
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
-        return "[credential-bearing URL removed]".to_string();
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some_and(|fragment| has_credential_param(&fragment.to_ascii_lowercase())) {
+        return Some("[credential-bearing URL removed]".to_string());
     }
     let sensitive_query = parsed.query_pairs().any(|(key, _)| {
         let key = key.to_ascii_lowercase();
-        let compact = key.replace(['_', '-'], "");
-        key == "verifier" || key == "signature" || key == "sig" || key == "token" || key == "access_token" || key == "session_token" || key == "refresh_token" || key == "client_secret" || key == "expires" || key.starts_with("x-amz-") || key.starts_with("x-goog-") || matches!(compact.as_str(), "accesstoken" | "refreshtoken" | "clientsecret")
+        key == "expires" || key.starts_with("x-amz-") || key.starts_with("x-goog-") || CREDENTIAL_PARAMS.contains(&key.as_str())
     });
-    if sensitive_query {
-        return "[signed URL removed]".to_string();
-    }
-    value
+    sensitive_query.then(|| "[signed URL removed]".to_string())
 }
 fn remove_html_blocks(value: &str) -> String {
     let mut output = value.to_string();
@@ -704,6 +804,33 @@ mod tests {
         assert_eq!(scrub_string("https://school.test/file#access_token=secret"), "[credential-bearing URL removed]");
         assert_eq!(scrub_string("https://storage.test/file?X-Goog-Signature=secret"), "[signed URL removed]");
         assert_eq!(scrub_string("Authorization: Bearer secret"), "[bearer credential removed]");
+    }
+    #[test]
+    fn prose_keeps_structure_and_loses_only_the_secret() {
+        let comment = "Fix intro.\n2. Add thesis.\nSee https://files.test/doc.pdf?verifier=abc123 for the rubric.";
+        assert_eq!(scrub_string(comment), "Fix intro.\n2. Add thesis.\nSee [signed URL removed] for the rubric.");
+        assert_eq!(scrub_string("token 1234~AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 leaked"), "token [Canvas token removed] leaked");
+        assert_eq!(scrub_string("use Bearer abcdefghijklmnop1234 here"), "use Bearer [bearer credential removed] here");
+        assert_eq!(scrub_string("design=modern layout"), "design=modern layout", "sig= only matches at a parameter boundary");
+        assert_eq!(scrub_string("https://docs.google.com/document/d/x/edit#heading=h.1"), "https://docs.google.com/document/d/x/edit#heading=h.1");
+        assert_eq!(scrub_string("Ignore\u{202E}txt.exe\u{E0041}\u{200B} hidden"), "Ignoretxt.exe hidden", "bidi overrides, tag and zero-width characters are stripped");
+        assert_eq!(scrub_string("caf\u{00E9} \u{200D}"), "caf\u{00E9} \u{200D}", "real text and joiners are kept");
+    }
+    #[test]
+    fn html_to_text_keeps_paragraphs_lists_and_inline_runs() {
+        let html = "<p>Read <b>chapter</b> 3.</p><ul><li>Answer x<sup>2</sup></li><li>Cite one source</li></ul><p>Due   Friday<br>at noon</p>";
+        assert_eq!(plain_text(html), "Read chapter 3.\n\n- Answer x2\n- Cite one source\n\nDue Friday\nat noon");
+        let rich = normalize_value(serde_json::json!({"description": "<p>See <a href=\"https://x.test/f?verifier=s\">https://x.test/f?verifier=s</a></p>"}));
+        assert!(!rich.to_string().contains("verifier=s"), "rich-text fields are scrubbed after HTML conversion: {rich}");
+    }
+    #[test]
+    fn file_names_and_reference_segments_are_portable_and_safe() {
+        assert_eq!(safe_filename("Lab: part 1/2 <final>?.docx"), "Lab- part 1-2 -final--.docx");
+        assert_eq!(safe_filename("CON.txt"), "Canvas-CON.txt");
+        assert_eq!(safe_filename("..hidden. "), "hidden");
+        let long = format!("{}.pdf", "a".repeat(400));
+        assert!(safe_filename(&long).ends_with(".pdf") && safe_filename(&long).chars().count() == 160);
+        assert!(parse_reference("course:../assignment:..").is_none());
     }
     #[test]
     fn plain_relative_credential_query_is_removed() {
