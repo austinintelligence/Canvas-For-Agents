@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/canvas-logo.svg" width="320" alt="Canvas for Agents logo"></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/canvas-for-agents-logo.svg"><img src="assets/canvas-for-agents-logo-light.svg" width="560" alt="Canvas for Agents logo"></picture></p>
 <h1 align="center">canvas-for-agents</h1>
 <p align="center"><strong>A student's Canvas, for AI agents, in one fast command.</strong><br>What's due, what changed, what an assignment needs, what you need on the final. Canvas changes always go through a preview you approve.</p>
 <p align="center"><a href="docs/guide.md"><strong>Get started</strong></a> · <a href="docs/reference.md">Reference</a> · <a href="docs/architecture.md">How it works</a> · <a href="SECURITY.md">Security</a> · <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-8CF2C1"></a></p>
