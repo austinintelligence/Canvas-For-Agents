@@ -1,17 +1,17 @@
 use crate::app::AppError;
 use crate::model::{ActiveProfile, ProfileSummary};
-use directories::ProjectDirs;
-use keyring::Entry;
+use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
-const SERVICE: &str = "canvas-lms-for-agents";
+const APP: &str = "canvas-for-agents";
 const STORE_RESPONSE_LIMIT: usize = 1024 * 1024;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ConfigFile {
@@ -20,14 +20,67 @@ pub struct ConfigFile {
     #[serde(default)]
     pub default_profile: Option<String>,
 }
+/// Per-user folders, the same shape on every OS:
+///
+/// | | Linux and macOS (XDG) | Windows |
+/// | --- | --- | --- |
+/// | config (profiles, credentials, course nicknames) | `$XDG_CONFIG_HOME/canvas-for-agents` (`~/.config/...`) | `%APPDATA%\\canvas-for-agents` |
+/// | data (optional snapshots) | `$XDG_DATA_HOME/canvas-for-agents` (`~/.local/share/...`) | `%LOCALAPPDATA%\\canvas-for-agents` |
+/// | state (pending plans) | `$XDG_STATE_HOME/canvas-for-agents` (`~/.local/state/...`) | `%LOCALAPPDATA%\\canvas-for-agents\\state` |
+///
+/// `CANVAS_HOME` puts all three under one folder (portable installs, tests, containers).
+pub(crate) struct AppDirs {
+    pub config: PathBuf,
+    pub data: PathBuf,
+    pub state: PathBuf,
+}
+pub(crate) fn app_dirs() -> Option<AppDirs> {
+    if let Some(home) = non_empty_env("CANVAS_HOME").map(PathBuf::from) {
+        return Some(AppDirs { config: home.join("config"), data: home.join("data"), state: home.join("state") });
+    }
+    let base = BaseDirs::new()?;
+    if cfg!(windows) {
+        let local = base.data_local_dir().join(APP);
+        return Some(AppDirs { config: base.config_dir().join(APP), data: local.clone(), state: local.join("state") });
+    }
+    // XDG on every Unix, including macOS, so dotfiles and backups look the same everywhere.
+    let xdg = |variable: &str, fallback: &str| non_empty_env(variable).map(PathBuf::from).filter(|path| path.is_absolute()).unwrap_or_else(|| base.home_dir().join(fallback)).join(APP);
+    Some(AppDirs { config: xdg("XDG_CONFIG_HOME", ".config"), data: xdg("XDG_DATA_HOME", ".local/share"), state: xdg("XDG_STATE_HOME", ".local/state") })
+}
 pub fn config_dir() -> Option<PathBuf> {
-    ProjectDirs::from("com", "openai", "canvas-lms").map(|dirs| dirs.config_dir().to_path_buf())
+    app_dirs().map(|dirs| dirs.config)
 }
 pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("profiles.json"))
 }
 pub fn plans_dir() -> Option<PathBuf> {
-    ProjectDirs::from("com", "openai", "canvas-lms").map(|dirs| dirs.data_local_dir().join("plans"))
+    app_dirs().map(|dirs| dirs.state.join("plans"))
+}
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    app_dirs().map(|dirs| dirs.data)
+}
+/// Earlier versions kept non-secret profiles and course nicknames in platform folders
+/// (`com.openai.canvas-lms`, then `canvas-for-agents` under Application Support or AppData).
+/// Copy them once so an upgrade keeps profiles and nicknames. Tokens lived in the OS keychain and
+/// are deliberately not read: reading them is what caused the approval prompts.
+fn migrate_legacy_config(config: &Path) {
+    if config.join("profiles.json").exists() || non_empty_env("CANVAS_HOME").is_some() {
+        return;
+    }
+    let candidates = [ProjectDirs::from("com", "openai", "canvas-lms"), ProjectDirs::from("", "", APP)];
+    let Some(legacy) = candidates.into_iter().flatten().map(|dirs| dirs.config_dir().to_path_buf()).find(|dir| dir != config && dir.join("profiles.json").is_file()) else {
+        return;
+    };
+    if fs::create_dir_all(config).is_err() {
+        return;
+    }
+    restrict_directory(config);
+    for name in ["profiles.json", "student-context.json"] {
+        let (from, to) = (legacy.join(name), config.join(name));
+        if from.is_file() && !to.exists() && fs::copy(&from, &to).is_ok() {
+            restrict_file(&to);
+        }
+    }
 }
 pub(crate) fn hosted_store() -> Result<Option<(reqwest::Client, String, String)>, String> {
     for (url_name, token_name) in [("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"), ("KV_REST_API_URL", "KV_REST_API_TOKEN")] {
@@ -39,8 +92,7 @@ pub(crate) fn hosted_store() -> Result<Option<(reqwest::Client, String, String)>
                 if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() || !matches!(parsed.path(), "" | "/") {
                     return Err(format!("{url_name} must be an HTTPS origin"));
                 }
-                let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(10)).build().map_err(|_| "could not build the hosted state client".to_string())?;
-                return Ok(Some((client, raw.trim_end_matches('/').to_string(), token)));
+                return Ok(Some((hosted_store_client()?, raw.trim_end_matches('/').to_string(), token)));
             }
             (None, None) => {}
             _ => {
@@ -49,6 +101,13 @@ pub(crate) fn hosted_store() -> Result<Option<(reqwest::Client, String, String)>
         }
     }
     Ok(None)
+}
+/// One process-wide Upstash REST client so warm serverless instances reuse pooled TLS
+/// connections instead of building a client (and handshake) per store per request.
+/// Hosted functions run a single Tokio runtime for the process lifetime.
+fn hosted_store_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(10)).pool_idle_timeout(Duration::from_secs(50)).build().map_err(|_| "could not build the hosted state client".to_string())).clone()
 }
 pub(crate) async fn hosted_store_result(mut response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
@@ -69,6 +128,9 @@ pub fn load_file() -> Result<ConfigFile, AppError> {
     let Some(path) = config_path() else {
         return Ok(ConfigFile::default());
     };
+    if let Some(config) = path.parent() {
+        migrate_legacy_config(config);
+    }
     if !path.exists() {
         return Ok(ConfigFile::default());
     }
@@ -102,17 +164,13 @@ pub fn normalize_base_url(raw: &str) -> Result<String, AppError> {
     if url.scheme() != "https" && !(url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"))) {
         return Err(AppError::Config("Canvas needs a secure web address.".to_string()));
     }
+    // Canvas is served from the origin root; a pasted course or dashboard link keeps only the origin.
     url.set_query(None);
     url.set_fragment(None);
-    let path = url.path().trim_end_matches('/').to_string();
-    url.set_path(&path);
+    url.set_path("");
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
-pub fn keyring_entry(profile: &str) -> Result<Entry, AppError> {
-    Entry::new(SERVICE, profile).map_err(|error| AppError::Config(format!("The computer could not open its secure token store: {error}")))
-}
 pub fn load_active() -> Result<Option<ActiveProfile>, AppError> {
-    let config = load_file()?;
     let env_base = non_empty_env("CANVAS_BASE_URL");
     let env_token = non_empty_env("CANVAS_ACCESS_TOKEN");
     let env_profile = non_empty_env("CANVAS_PROFILE");
@@ -124,18 +182,16 @@ pub fn load_active() -> Result<Option<ActiveProfile>, AppError> {
         }
         return Ok(Some(ActiveProfile { name: env_profile.unwrap_or_else(|| "environment".to_string()), base_url, token, user: None, timezone: None }));
     }
+    // Environment credentials win before the profile file is parsed, so a damaged file cannot block them.
+    let config = load_file()?;
     let name = env_profile.or(config.default_profile).or_else(|| config.profiles.keys().next().cloned());
     let Some(name) = name else {
         return Ok(None);
     };
     let Some(summary) = config.profiles.get(&name) else {
-        return Err(AppError::Config(format!("The Canvas profile \"{name}\" is not saved. Run canvas auth login.")));
+        return Err(AppError::Config(format!("The Canvas profile \"{name}\" is not saved. Run canvas auth setup.")));
     };
-    let entry = keyring_entry(&name)?;
-    let token = entry.get_password().map_err(|_| AppError::Config(format!("The token for \"{name}\" is not available. Run canvas auth login.")))?;
-    if token.trim().is_empty() {
-        return Err(AppError::Config(format!("The token for \"{name}\" is empty. Run canvas auth login.")));
-    }
+    let token = crate::credentials::read(&name)?.ok_or_else(|| AppError::Setup(format!("No Canvas token is saved for \"{name}\". Run canvas auth setup, or set CANVAS_TOKEN_COMMAND.")))?;
     Ok(Some(ActiveProfile { name, base_url: normalize_base_url(&summary.base_url)?, token, user: summary.user.clone(), timezone: summary.timezone.clone() }))
 }
 pub fn save_profile(profile: &ActiveProfile) -> Result<(), AppError> {
@@ -143,15 +199,10 @@ pub fn save_profile(profile: &ActiveProfile) -> Result<(), AppError> {
     config.profiles.insert(profile.name.clone(), ProfileSummary { name: profile.name.clone(), base_url: profile.base_url.clone(), user: profile.user.clone(), timezone: profile.timezone.clone() });
     config.default_profile = Some(profile.name.clone());
     save_file(&config)?;
-    keyring_entry(&profile.name)?.set_password(&profile.token).map_err(|error| AppError::Config(format!("The token was not saved in the computer's secure store: {error}")))
+    crate::credentials::write(&profile.name, &profile.token)
 }
 pub fn remove_profile(name: &str) -> Result<(), AppError> {
-    match keyring_entry(name)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(error) => {
-            return Err(AppError::Config(format!("The saved Canvas token could not be removed from the computer's secure store: {error}")));
-        }
-    }
+    crate::credentials::remove(name)?;
     let mut config = load_file()?;
     config.profiles.remove(name);
     if config.default_profile.as_deref() == Some(name) {
@@ -210,6 +261,13 @@ fn restrict_directory(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::non_empty_value;
+    #[test]
+    fn pasted_canvas_links_reduce_to_the_school_origin() {
+        assert_eq!(super::normalize_base_url("https://school.instructure.com/courses/123/assignments?x=1#top").unwrap(), "https://school.instructure.com");
+        assert_eq!(super::normalize_base_url(" https://School.Instructure.com/ ").unwrap(), "https://school.instructure.com");
+        assert!(super::normalize_base_url("http://school.instructure.com").is_err(), "plain http is only allowed for loopback");
+        assert!(super::normalize_base_url("https://user:pass@school.instructure.com").is_err());
+    }
     #[test]
     fn blank_environment_values_are_not_configuration() {
         assert_eq!(non_empty_value(Some(String::new())), None);

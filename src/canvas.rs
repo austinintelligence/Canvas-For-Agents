@@ -25,6 +25,13 @@ const MAX_SESSION_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_ASSIGNMENT_CACHE_ENTRIES: usize = 256;
 const MAX_ASSIGNMENT_GATES: usize = 256;
 pub const RETRIEVAL_BUDGET: usize = 5_000;
+
+/// One paged read: the items gathered and whether a limit, not the end of the list, stopped it.
+#[derive(Debug, Default)]
+pub struct Collected {
+    pub items: Vec<Value>,
+    pub capped: bool,
+}
 #[derive(Clone)]
 struct CacheEntry {
     fetched: Instant,
@@ -75,7 +82,7 @@ impl CanvasSession {
         parsed.set_fragment(None);
         let base_url = parsed.to_string().trim_end_matches('/').to_string();
         let origin = parsed.clone();
-        let http = Client::builder().timeout(Duration::from_secs(45)).redirect(same_origin_redirect_policy(origin)).build()?;
+        let http = Client::builder().timeout(Duration::from_secs(45)).connect_timeout(Duration::from_secs(10)).redirect(same_origin_redirect_policy(origin)).build()?;
         Ok(Self {
             http,
             base_url,
@@ -99,7 +106,7 @@ impl CanvasSession {
         let addresses = validate_transfer_url(&origin, false, false).await?;
         session.allow_private_origin = false;
         session.pinned_origin_addresses = Some(Arc::from(addresses.clone().into_boxed_slice()));
-        session.http = Client::builder().timeout(Duration::from_secs(45)).resolve_to_addrs(&session.host, &addresses).redirect(same_origin_redirect_policy(origin)).build()?;
+        session.http = Client::builder().timeout(Duration::from_secs(45)).connect_timeout(Duration::from_secs(10)).no_proxy().resolve_to_addrs(&session.host, &addresses).redirect(same_origin_redirect_policy(origin)).build()?;
         Ok(session)
     }
     pub fn base_url(&self) -> &str {
@@ -157,19 +164,19 @@ impl CanvasSession {
     }
     pub async fn active_courses(&self, limit: usize) -> Result<Arc<[Value]>, AppError> {
         if let Some(entry) = self.course_cache.read().await.as_ref()
-            && entry.fetched.elapsed() < Duration::from_secs(15)
+            && entry.fetched.elapsed() < COURSE_CACHE_TTL
             && entry.limit >= limit
         {
             return Ok(Arc::clone(&entry.values));
         }
         let _gate = self.course_gate.lock().await;
         if let Some(entry) = self.course_cache.read().await.as_ref()
-            && entry.fetched.elapsed() < Duration::from_secs(15)
+            && entry.fetched.elapsed() < COURSE_CACHE_TTL
             && entry.limit >= limit
         {
             return Ok(Arc::clone(&entry.values));
         }
-        let values = self.collect("/api/v1/courses", &[pair("enrollment_state", "active"), pair("per_page", "100")], limit).await?;
+        let values = self.collect("/api/v1/courses", &[pair("enrollment_state", "active"), pair("include[]", "teachers"), pair("per_page", "100")], limit).await?;
         let values: Arc<[Value]> = Arc::from(values.into_boxed_slice());
         *self.course_cache.write().await = Some(CacheEntry { fetched: Instant::now(), limit, values: Arc::clone(&values) });
         Ok(values)
@@ -235,7 +242,7 @@ impl CanvasSession {
                         Ok(values) => values,
                         Err(error) if is_optional_source_error(&error) => {
                             warnings.push(format!("{}: assignments could not be read ({})", course_title, error));
-                            Arc::from(Vec::<Value>::new().into_boxed_slice())
+                            return Ok((Vec::new(), warnings, Some(error)));
                         }
                         Err(error) => return Err(error),
                     };
@@ -246,17 +253,24 @@ impl CanvasSession {
                     if compacted.iter().any(|item| item.get("submission_evidence").and_then(Value::as_str) == Some("unavailable")) {
                         warnings.push(format!("assignments in {course_title}: submission data unavailable; workflow is unknown"));
                     }
-                    Ok::<(Vec<Value>, Vec<String>), AppError>((compacted, warnings))
+                    Ok::<(Vec<Value>, Vec<String>, Option<AppError>), AppError>((compacted, warnings, None))
                 })
             })
             .collect::<Vec<_>>();
+        let job_count = jobs.len();
         let batches = stream::iter(jobs).buffer_unordered(4).collect::<Vec<_>>().await;
         let mut items = Vec::new();
         let mut warnings = Vec::new();
+        let mut failures = Vec::new();
         for batch in batches {
-            let (mut values, batch_warnings) = batch?;
+            let (mut values, batch_warnings, failure) = batch?;
             items.append(&mut values);
             warnings.extend(batch_warnings);
+            failures.extend(failure);
+        }
+        // One unreadable course is a partial answer; every course failing is not "nothing due".
+        if job_count > 0 && failures.len() == job_count {
+            return Err(failures.swap_remove(0));
         }
         items.sort_by(|left, right| left.get("due").and_then(Value::as_str).unwrap_or("").cmp(right.get("due").and_then(Value::as_str).unwrap_or("")).then_with(|| left.get("title").and_then(Value::as_str).unwrap_or("").cmp(right.get("title").and_then(Value::as_str).unwrap_or(""))));
         warnings.sort();
@@ -292,7 +306,7 @@ impl CanvasSession {
             .map(compact_planner_item)
             .collect())
     }
-    pub async fn planner_collection_window(&self, course_scope: Option<&str>, from: Option<NaiveDate>, to: Option<NaiveDate>, _limit: usize) -> Result<Vec<Value>, AppError> {
+    pub async fn planner_collection_window(&self, course_scope: Option<&str>, from: Option<NaiveDate>, to: Option<NaiveDate>, limit: usize) -> Result<Collected, AppError> {
         let mut params = vec![pair("per_page", "100")];
         if let Some(from) = from {
             params.push(pair("start_date", &from.to_string()));
@@ -303,14 +317,20 @@ impl CanvasSession {
         if let Some(scope) = course_scope {
             params.push(pair("context_codes[]", &format!("course_{scope}")));
         }
-        let values = self.collect("/api/v1/planner/items", &params, RETRIEVAL_BUDGET).await?;
-        Ok(values.into_iter().map(|value| compact_planner_item(&value)).collect())
+        let found = self.collect_until("/api/v1/planner/items", &params, limit, |_| false).await?;
+        Ok(Collected { items: found.items.iter().map(compact_planner_item).collect(), capped: found.capped })
     }
-    pub async fn activity_collection(&self, _limit: usize) -> Result<Vec<Value>, AppError> {
-        self.collect("/api/v1/users/self/activity_stream", &[pair("per_page", "100")], RETRIEVAL_BUDGET).await
+    /// Newest activity first, stopping at `since` (a UTC date; a one-day margin covers timezone offsets).
+    pub async fn activity_since(&self, since: NaiveDate, limit: usize) -> Result<Collected, AppError> {
+        let floor = since - ChronoDuration::days(1);
+        let is_past_window = move |item: &Value| item.get("created_at").or_else(|| item.get("updated_at")).and_then(Value::as_str).and_then(|value| value.get(..10)).and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()).is_some_and(|day| day < floor);
+        self.collect_until("/api/v1/users/self/activity_stream", &[pair("per_page", "100")], limit, is_past_window).await
     }
-    pub async fn todo_collection(&self, _limit: usize) -> Result<Vec<Value>, AppError> {
-        self.collect("/api/v1/users/self/todo", &[pair("per_page", "100")], RETRIEVAL_BUDGET).await
+    pub async fn activity_collection(&self, limit: usize) -> Result<Collected, AppError> {
+        self.collect_until("/api/v1/users/self/activity_stream", &[pair("per_page", "100")], limit, |_| false).await
+    }
+    pub async fn todo_collection(&self, limit: usize) -> Result<Collected, AppError> {
+        self.collect_until("/api/v1/users/self/todo", &[pair("per_page", "100")], limit, |_| false).await
     }
     pub async fn assignment_placement(&self, target: &EntityRef) -> Result<Vec<Value>, AppError> {
         let Some(course_id) = target.course_id.as_deref() else {
@@ -538,8 +558,9 @@ impl CanvasSession {
             });
         }
         if state == "todo" {
-            let values = self.todo_collection(limit.max(50)).await?;
-            let warnings = (values.len() >= RETRIEVAL_BUDGET).then(|| format!("todo: retrieval capped at {RETRIEVAL_BUDGET}")).into_iter().collect();
+            let found = self.todo_collection(limit.max(50)).await?;
+            let warnings = found.capped.then(|| format!("todo: truncated at {} items; narrow the request or raise limit", limit.max(50))).into_iter().collect();
+            let values = found.items;
             let items = values
                 .into_iter()
                 .filter(|value| {
@@ -577,15 +598,16 @@ impl CanvasSession {
             return Ok(SourceSearch { items: result, warnings: Vec::new() });
         }
         if state == "activity" || state == "new" {
-            let activity = self.activity_collection(RETRIEVAL_BUDGET).await?;
-            let todo = self.todo_collection(RETRIEVAL_BUDGET).await?;
+            let activity = self.activity_collection(limit.max(50)).await?;
+            let todo = self.todo_collection(limit.max(50)).await?;
             let mut warnings = Vec::new();
-            if activity.len() >= RETRIEVAL_BUDGET {
-                warnings.push(format!("activity: retrieval capped at {RETRIEVAL_BUDGET}"));
+            if activity.capped {
+                warnings.push(format!("activity: truncated at {} items; narrow the window or raise limit", limit.max(50)));
             }
-            if todo.len() >= RETRIEVAL_BUDGET {
-                warnings.push(format!("todo: retrieval capped at {RETRIEVAL_BUDGET}"));
+            if todo.capped {
+                warnings.push(format!("todo: truncated at {} items; narrow the request or raise limit", limit.max(50)));
             }
+            let (activity, todo) = (activity.items, todo.items);
             let mut result = activity
                 .into_iter()
                 .map(|value| {
@@ -603,8 +625,8 @@ impl CanvasSession {
                     "course_id": value.get("course_id").or_else(|| value.get("context_id")), "due": value.get("due_at").or_else(|| value.get("due")), "data": value
                 })
             }));
+            // Each source is capped on its own above, so a full activity stream cannot crowd out to-dos.
             result.retain(|value| course_scope.is_none_or(|scope| id_matches(value.get("course_id"), scope)));
-            result.truncate(limit);
             return Ok(SourceSearch { items: result, warnings });
         }
         let state = state.to_string();
@@ -650,6 +672,7 @@ impl CanvasSession {
         let mut params = vec![pair("include[]", "submission")];
         if target.kind == "assignment" && matches!(view, View::Context | View::Full) {
             params.push(pair("include[]", "rubric"));
+            params.push(pair("include[]", "can_submit"));
         }
         let mut value = self.get_json(&target.endpoint, &params).await?;
         if target.kind == "course" && matches!(view, View::Context | View::Full) && depth > 0 {
@@ -668,11 +691,21 @@ impl CanvasSession {
         };
         let fields = fields.into_iter().map(str::to_string).collect::<Vec<_>>();
         let mut projected = render::select_value(normalized, &fields);
+        let mut truncated = false;
         if let Some(description) = projected.get_mut("description")
             && let Some(text) = description.as_str()
         {
-            let max = if matches!(view, View::Detail) { 1_200 } else { 4_000 };
+            // Task packets need whole instructions; lists only need a preview.
+            let max = match view {
+                View::Detail => 1_200,
+                View::Context => 16_000,
+                _ => 4_000,
+            };
+            truncated = text.chars().count() > max;
             *description = Value::String(render::compact_text(text, max));
+        }
+        if truncated && let Some(object) = projected.as_object_mut() {
+            object.insert("description_truncated".to_string(), Value::Bool(true));
         }
         Ok(projected)
     }
@@ -754,7 +787,7 @@ impl CanvasSession {
             "update" => {}
             _ => {}
         }
-        let params = if matches!(op.as_str(), "submit" | "upload") { vec![pair("include[]", "submission")] } else { Vec::new() };
+        let params = if matches!(op.as_str(), "submit" | "upload") { vec![pair("include[]", "submission"), pair("include[]", "can_submit")] } else { Vec::new() };
         let current = self.get_json(&target.endpoint, &params).await?;
         if current.get("locked_for_user").and_then(Value::as_bool) == Some(true) {
             return Err(AppError::Locked(target.title.clone()));
@@ -829,10 +862,22 @@ impl CanvasSession {
     }
     pub async fn read_after_write(&self, action: &PlannedAction, response: &Value) -> Result<Value, AppError> {
         match action.input.op.to_ascii_lowercase().as_str() {
-            "comment" | "post" | "reply" => self.collect(&format!("{}/entries", action.target.endpoint), &[], 100).await.map(Value::Array),
+            "comment" | "post" | "reply" => self.collect(&format!("{}/entries", action.target.endpoint), &[pair("per_page", "100")], 100).await.map(Value::Array),
             "message" => {
-                let id = json_id(response.get("id")).ok_or_else(|| AppError::StateUncertain("Canvas returned no conversation identity for readback".to_string()))?;
-                self.get_json(&format!("/api/v1/conversations/{id}"), &[]).await
+                // Canvas answers with an array: one conversation per recipient unless it is a group conversation.
+                let receipts = match response {
+                    Value::Array(items) => items.iter().collect::<Vec<_>>(),
+                    other => vec![other],
+                };
+                let ids = receipts.iter().filter_map(|receipt| json_id(receipt.get("id"))).collect::<Vec<_>>();
+                if ids.is_empty() {
+                    return Err(AppError::StateUncertain("Canvas returned no conversation identity for readback".to_string()));
+                }
+                let mut readbacks = Vec::with_capacity(ids.len());
+                for id in ids.iter().take(50) {
+                    readbacks.push(self.get_json(&format!("/api/v1/conversations/{id}"), &[]).await?);
+                }
+                Ok(Value::Array(readbacks))
             }
             "upload" => {
                 let id = json_id(response.get("file_id")).ok_or_else(|| AppError::StateUncertain("Canvas returned no file identity for readback".to_string()))?;
@@ -952,13 +997,26 @@ impl CanvasSession {
             validate_transfer_url(url, allow_local, false).await?
         };
         let host = url.host_str().ok_or_else(|| AppError::InvalidInput("Canvas returned an unsafe transfer address".to_string()))?;
-        Client::builder().timeout(Duration::from_secs(120)).resolve_to_addrs(host, &addresses).redirect(reqwest::redirect::Policy::none()).build().map_err(AppError::from)
+        // Large files on slow links need progress-based timeouts, not a fixed wall clock.
+        let builder = Client::builder().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).resolve_to_addrs(host, &addresses).redirect(reqwest::redirect::Policy::none());
+        let builder = if self.pinned_origin_addresses.is_some() { builder.no_proxy() } else { builder };
+        builder.build().map_err(AppError::from)
     }
     pub async fn read_api(&self, path: &str, params: &BTreeMap<String, String>, limit: usize) -> Result<Value, AppError> {
+        // Check the normalized URL, not the raw string: `/api/v1/../../login` would otherwise escape.
+        if !Url::parse(&self.build_url(path)?)?.path().starts_with("/api/") {
+            return Err(AppError::InvalidInput("raw reads are limited to Canvas /api/ paths".to_string()));
+        }
         let pairs = params.iter().map(|(key, value)| (key.clone(), value.clone())).collect::<Vec<_>>();
         self.collect(path, &pairs, limit).await.map(Value::Array)
     }
     async fn collect(&self, path: &str, params: &[(String, String)], limit: usize) -> Result<Vec<Value>, AppError> {
+        self.collect_until(path, params, limit, |_| false).await.map(|collected| collected.items)
+    }
+    /// Page through a list endpoint until `limit` items, the end of the list, or the first item for
+    /// which `is_past_window` is true. `capped` is set only when the limit stopped paging early, which
+    /// means the caller's answer is incomplete. Stopping at the window edge is complete for that window.
+    async fn collect_until(&self, path: &str, params: &[(String, String)], limit: usize, is_past_window: impl Fn(&Value) -> bool) -> Result<Collected, AppError> {
         let mut next = Some(self.build_url(path)?);
         let mut query = Some(params.to_vec());
         let mut values = Vec::new();
@@ -976,15 +1034,18 @@ impl CanvasSession {
             match page.value {
                 Value::Array(items) => {
                     for item in items {
+                        if is_past_window(&item) {
+                            return Ok(Collected { items: values, capped: false });
+                        }
                         values.push(item);
                         if values.len() >= limit {
-                            return Ok(values);
+                            return Ok(Collected { items: values, capped: true });
                         }
                     }
                 }
                 value => {
                     values.push(value);
-                    return Ok(values);
+                    return Ok(Collected { items: values, capped: false });
                 }
             }
             if page.next.as_ref().is_some_and(|candidate| seen.contains(candidate)) {
@@ -993,7 +1054,7 @@ impl CanvasSession {
             next = page.next;
             query = None;
         }
-        Ok(values)
+        Ok(Collected { items: values, capped: false })
     }
     async fn get_json(&self, path: &str, params: &[(String, String)]) -> Result<Value, AppError> {
         let page = self.send_url(Method::GET, &self.build_url(path)?, params, None, true).await?;
@@ -1012,34 +1073,52 @@ impl CanvasSession {
             if let Some(form) = form {
                 request = request.form(form);
             }
-            let response = request.send().await?;
+            let response = match request.send().await {
+                Ok(response) => response,
+                // Idempotent reads survive transient connection failures; writes are never resent.
+                Err(error) if read_only && attempt < MAX_READ_RETRIES && (error.is_connect() || error.is_timeout()) => {
+                    tokio::time::sleep(retry_delay(attempt, None)).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let status = response.status();
             let headers = response.headers().clone();
             let retry_after = headers.get("retry-after").and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
             let next = headers.get("link").and_then(|value| value.to_str().ok()).and_then(render::next_link).map(|value| self.build_url(&value)).transpose()?;
             let value = parse_body(response, status.is_success()).await?;
             if status.is_success() {
+                if read_only && matches!(value, Value::String(_)) {
+                    return Err(AppError::Http { status: 502, message: "Canvas returned a web page instead of API data (often a login, single sign-on, or maintenance page).".to_string() });
+                }
                 return Ok(Page { value, next });
             }
-            if read_only && matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) && attempt < 2 {
-                let wait = retry_after.unwrap_or(2_u64.saturating_pow(attempt).min(20));
-                tokio::time::sleep(Duration::from_secs(wait.min(30))).await;
+            let rate_limited = status == StatusCode::TOO_MANY_REQUESTS || (status == StatusCode::FORBIDDEN && is_rate_limit_rejection(&headers, &value));
+            if read_only && (rate_limited || matches!(status, StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)) && attempt < MAX_READ_RETRIES {
+                tokio::time::sleep(retry_delay(attempt, retry_after)).await;
                 attempt += 1;
                 continue;
+            }
+            if rate_limited {
+                return Err(AppError::RateLimited);
             }
             let safe_value = render::normalize_value(value);
             let message = safe_value.get("errors").and_then(Value::as_array).and_then(|errors| errors.first()).and_then(|error| error.get("message")).and_then(Value::as_str).or_else(|| safe_value.get("message").and_then(Value::as_str)).or_else(|| safe_value.as_str()).unwrap_or("Canvas did not accept the request").to_string();
             let message = render::compact_text(&message, 2_000);
             return Err(match status {
-                StatusCode::UNAUTHORIZED => AppError::Unauthenticated,
+                StatusCode::UNAUTHORIZED => classify_unauthorized(&headers, &safe_value, message),
                 StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
                 StatusCode::NOT_FOUND => AppError::NotFound(message),
-                StatusCode::TOO_MANY_REQUESTS => AppError::RateLimited,
                 _ => AppError::Http { status: status.as_u16(), message },
             });
         }
     }
     fn build_url(&self, path: &str) -> Result<String, AppError> {
+        let raw_path = path.split(['?', '#']).next().unwrap_or(path);
+        if raw_path.split(['/', '\\']).any(|segment| matches!(segment, "." | "..")) || raw_path.to_ascii_lowercase().contains("%2e") {
+            return Err(AppError::Config("Canvas returned an unsafe path.".to_string()));
+        }
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             Url::parse(path)?
         } else {
@@ -1054,9 +1133,6 @@ impl CanvasSession {
         }
         if has_credential_query(&url) || url.fragment().is_some() {
             return Err(AppError::Config("Canvas returned a link with credential fields.".to_string()));
-        }
-        if url.path_segments().is_some_and(|mut segments| segments.any(|segment| segment == "..")) {
-            return Err(AppError::Config("Canvas returned an unsafe path.".to_string()));
         }
         Ok(url.to_string())
     }
@@ -1113,7 +1189,8 @@ fn is_configured_origin_ip(address: IpAddr) -> bool {
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
-fn is_public_ip(address: IpAddr) -> bool {
+/// Globally routable unicast only; shared by Canvas transfers and hosted OAuth metadata fetches.
+pub(crate) fn is_public_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_ipv4(address),
         IpAddr::V6(address) => is_public_ipv6(address),
@@ -1222,6 +1299,21 @@ fn readiness_gate(current: &Value, target: &EntityRef, action: &ActionInput) -> 
     }
     Ok(())
 }
+const MAX_READ_RETRIES: u32 = 3;
+/// Active courses change about once a term, and writes clear every cache, so most agent turns can
+/// skip refetching them. Assignment, planner, and activity data keep their short TTLs.
+const COURSE_CACHE_TTL: Duration = Duration::from_secs(120);
+/// Exponential backoff with jitter, honoring Retry-After but capped so hosted calls fit their deadline.
+fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
+    let base = retry_after.map_or_else(|| Duration::from_millis(500 * 2_u64.saturating_pow(attempt)), Duration::from_secs);
+    let jitter = Duration::from_millis((Uuid::new_v4().as_u128() % 400) as u64);
+    (base + jitter).min(Duration::from_secs(10))
+}
+/// Canvas throttles with `403 Forbidden (Rate Limit Exceeded)` rather than 429.
+fn is_rate_limit_rejection(headers: &reqwest::header::HeaderMap, body: &Value) -> bool {
+    let exhausted = headers.get("x-rate-limit-remaining").and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<f64>().ok()).is_some_and(|remaining| remaining <= 0.0);
+    exhausted || body.to_string().to_ascii_lowercase().contains("rate limit exceeded")
+}
 async fn parse_body(response: reqwest::Response, success: bool) -> Result<Value, AppError> {
     let limit = if success { MAX_RESPONSE_BODY_BYTES } else { MAX_ERROR_BODY_BYTES };
     parse_body_with_limit(response, limit).await
@@ -1247,7 +1339,13 @@ fn same_origin_redirect_policy(origin: Url) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         let target = attempt.url();
         let same_origin = target.scheme().eq_ignore_ascii_case(origin.scheme()) && target.host_str().zip(origin.host_str()).is_some_and(|(left, right)| left.eq_ignore_ascii_case(right)) && target.port_or_known_default() == origin.port_or_known_default();
-        if same_origin { attempt.follow() } else { attempt.stop() }
+        if attempt.previous().len() >= 5 {
+            attempt.error("Canvas redirected too many times")
+        } else if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
     })
 }
 fn has_credential_query(url: &Url) -> bool {
@@ -1260,12 +1358,29 @@ fn has_credential_query(url: &Url) -> bool {
 fn is_safe_canvas_web_url(url: &Url) -> bool {
     url.scheme().eq_ignore_ascii_case("https") || (url.scheme().eq_ignore_ascii_case("http") && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1")))
 }
+/// Canvas answers 401 both for a dead token (`"status":"unauthenticated"`, "Invalid access token")
+/// and for some ordinary permission failures (`"status":"unauthorized"`, "user not authorized to
+/// perform that action"). Only the first means "reconnect"; hosted mode revokes grants on it.
+/// A 401 without Canvas's own invalid-token signal (an SSO or gateway page during an incident) is
+/// reported as a Canvas error, because hosted mode revokes grants on `TokenRejected`.
+fn classify_unauthorized(headers: &reqwest::header::HeaderMap, body: &Value, message: String) -> AppError {
+    let status = body.get("status").and_then(Value::as_str).unwrap_or("");
+    let lower = message.to_ascii_lowercase();
+    let canvas_challenge = headers.get(reqwest::header::WWW_AUTHENTICATE).and_then(|value| value.to_str().ok()).is_some_and(|value| value.to_ascii_lowercase().contains("canvas"));
+    if status.eq_ignore_ascii_case("unauthorized") || lower.contains("not authorized") {
+        AppError::PermissionDenied(message)
+    } else if status.eq_ignore_ascii_case("unauthenticated") || lower.contains("access token") || canvas_challenge {
+        AppError::TokenRejected
+    } else {
+        AppError::Http { status: 401, message }
+    }
+}
 fn session_handoff_error() -> AppError {
     AppError::Config("Canvas could not prepare a browser session.".to_string())
 }
 fn session_status_error(status: StatusCode) -> AppError {
     match status {
-        StatusCode::UNAUTHORIZED => AppError::Unauthenticated,
+        StatusCode::UNAUTHORIZED => AppError::TokenRejected,
         StatusCode::FORBIDDEN => AppError::PermissionDenied("Canvas did not permit a browser session.".to_string()),
         StatusCode::NOT_FOUND => AppError::NotFound("Canvas browser session is unavailable.".to_string()),
         _ => AppError::Http { status: status.as_u16(), message: "Canvas could not create a browser session.".to_string() },
@@ -1274,6 +1389,9 @@ fn session_status_error(status: StatusCode) -> AppError {
 fn optional_source(result: Result<Vec<Value>, AppError>, course_title: &str, source: &str, warnings: &mut Vec<String>) -> Result<Vec<Value>, AppError> {
     match result {
         Ok(values) => Ok(values),
+        // A tab the teacher turned off (Files, Pages, ...) answers 403/404 every time. That is a definite
+        // "this course has none", not missing evidence, so it must not mark every result partial.
+        Err(AppError::PermissionDenied(_) | AppError::NotFound(_)) => Ok(Vec::new()),
         Err(error) if is_optional_source_error(&error) => {
             warnings.push(format!("{}: {} could not be read ({})", course_title, source, error));
             Ok(Vec::new())
@@ -1305,6 +1423,14 @@ fn compact_planner_item(value: &Value) -> Value {
     });
     if let Some(details) = value.get("details").and_then(Value::as_str) {
         item["summary"] = Value::String(render::compact_text(details, 240));
+    }
+    // The assignment id (joins to the assignment list) and the instructor-comment flag. Canvas has used both
+    // `has_feedback` and `with_feedback` for the flag, so either is read.
+    if let Some(id) = plannable.and_then(|plannable| plannable.get("id")) {
+        item["plannable_id"] = id.clone();
+    }
+    if let Some(flag) = value.get("submissions").and_then(|submissions| submissions.get("has_feedback").or_else(|| submissions.get("with_feedback"))).and_then(Value::as_bool) {
+        item["has_feedback"] = Value::Bool(flag);
     }
     if let Some(url) = plannable.and_then(|item| item.get("html_url")).or_else(|| value.get("html_url")) {
         item["url"] = url.clone();
@@ -1339,7 +1465,13 @@ fn compact_assignment(value: &Value, course_id: &str, course_title: &str) -> Val
     let submission_evidence = if submission_has_evidence(value.get("submission")) { "included" } else { "unavailable" };
     let submission = value.get("submission").cloned().unwrap_or(Value::Null);
     let status = submission.get("workflow_state").and_then(Value::as_str).or_else(|| submission.get("status").and_then(Value::as_str)).unwrap_or("unknown");
-    let missing = value.get("missing").and_then(Value::as_bool) == Some(true) || submission.get("missing").and_then(Value::as_bool) == Some(true) || (submission_evidence == "included" && matches!(status, "unsubmitted" | "pending") && value.get("due_at").and_then(Value::as_str).and_then(parse_canvas_time).is_some_and(|due| due < Utc::now()));
+    // Canvas's own flag is authoritative; the past-due guess applies only when Canvas is silent, and
+    // never to excused work or assignments that take no online submission.
+    let excused = value.get("excused").or_else(|| submission.get("excused")).and_then(Value::as_bool) == Some(true);
+    let offline = value.get("submission_types").and_then(Value::as_array).is_some_and(|types| !types.is_empty() && types.iter().all(|kind| matches!(kind.as_str(), Some("none" | "on_paper" | "not_graded"))));
+    let canvas_missing = submission.get("missing").or_else(|| value.get("missing")).and_then(Value::as_bool);
+    let past_due = value.get("due_at").and_then(Value::as_str).and_then(parse_canvas_time).is_some_and(|due| due < Utc::now());
+    let missing = !excused && canvas_missing.unwrap_or(!offline && submission_evidence == "included" && status == "unsubmitted" && past_due);
     let workflow = match status {
         "pending" | "pending_review" => "pending_review",
         "submitted" => "submitted",
@@ -1435,6 +1567,111 @@ pub(crate) fn profile_today(timezone: Option<&str>) -> NaiveDate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{MockResponse, mock_canvas};
+    #[test]
+    fn planner_items_carry_the_assignment_id_and_comment_flag() {
+        let live = json!({"plannable_type":"assignment","plannable_date":"2026-10-06T04:59:00Z","course_id":12,"context_name":"Biology","plannable":{"id":34,"title":"Lab report","due_at":"2026-10-06T04:59:00Z","points_possible":20.0},"submissions":{"submitted":true,"graded":true,"has_feedback":true,"missing":false}});
+        let item = compact_planner_item(&live);
+        assert_eq!(item["plannable_id"], json!(34));
+        assert_eq!(item["has_feedback"], json!(true));
+        let docs_shape = json!({"plannable_type":"assignment","plannable":{"id":7},"submissions":{"with_feedback":false}});
+        assert_eq!(compact_planner_item(&docs_shape)["has_feedback"], json!(false), "docs spelling is read too");
+        assert!(compact_planner_item(&json!({"plannable_type":"assignment","submissions":false})).get("has_feedback").is_none(), "no submission data means no claim");
+    }
+    #[test]
+    fn disabled_course_tabs_are_empty_not_incomplete() {
+        let mut warnings = Vec::new();
+        assert!(optional_source(Err(AppError::PermissionDenied("x".into())), "Course", "files", &mut warnings).unwrap().is_empty());
+        assert!(optional_source(Err(AppError::NotFound("x".into())), "Course", "pages", &mut warnings).unwrap().is_empty());
+        assert!(warnings.is_empty(), "a turned-off tab is a definite answer");
+        optional_source(Err(AppError::RateLimited), "Course", "files", &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 1, "throttling is still missing evidence");
+    }
+    #[tokio::test]
+    async fn canvas_401_distinguishes_dead_tokens_from_permission_failures() {
+        let (base, task) = mock_canvas(move |_, path, _| {
+            if path.starts_with("/api/v1/forbidden") {
+                MockResponse::json(401, r#"{"status":"unauthorized","errors":[{"message":"user not authorized to perform that action"}]}"#)
+            } else if path.starts_with("/api/v1/gateway") {
+                MockResponse::json(401, "<html>Sign in</html>")
+            } else {
+                MockResponse::json(401, r#"{"status":"unauthenticated","errors":[{"message":"Invalid access token."}]}"#)
+            }
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        assert!(matches!(session.get_json("/api/v1/forbidden", &[]).await, Err(AppError::PermissionDenied(_))), "a permission failure must not send the student to reconnect");
+        assert!(matches!(session.get_json("/api/v1/users/self/profile", &[]).await, Err(AppError::TokenRejected)));
+        assert!(matches!(session.get_json("/api/v1/gateway", &[]).await, Err(AppError::Http { status: 401, .. })), "an unexplained 401 must not revoke a hosted grant");
+        task.abort();
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn raw_reads_cannot_escape_the_api_prefix() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let (base, task) = mock_canvas(move |_, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            MockResponse::json(200, "[]")
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        for path in ["/api/v1/../../login/session_token", "/api/v1/%2e%2e/%2E%2E/login/session_token", "/api/v1\\..\\..\\login", "/login/session_token"] {
+            assert!(session.read_api(path, &BTreeMap::new(), 10).await.is_err(), "{path} must be rejected");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "rejected paths never reach Canvas with the token");
+        assert!(session.read_api("/api/v1/courses", &BTreeMap::new(), 10).await.is_ok());
+        task.abort();
+    }
+    #[tokio::test]
+    async fn canvas_403_rate_limit_is_retried_then_reported_as_rate_limited() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (base, task) = mock_canvas(move |_, path, _| {
+            let call = seen.fetch_add(1, Ordering::SeqCst);
+            if path.starts_with("/api/v1/always") || call == 0 {
+                return MockResponse::json(403, "403 Forbidden (Rate Limit Exceeded)").header("Retry-After", "0").header("X-Rate-Limit-Remaining", "0.0");
+            }
+            MockResponse::json(200, r#"{"id":"1"}"#)
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        assert_eq!(session.get_json("/api/v1/once", &[]).await.unwrap()["id"], "1", "one throttled read recovers");
+        assert!(matches!(session.get_json("/api/v1/always", &[]).await, Err(AppError::RateLimited)), "persistent throttling is RateLimited, not PermissionDenied");
+        task.abort();
+    }
+    #[tokio::test]
+    async fn html_on_success_and_redirect_loops_fail_instead_of_looking_empty() {
+        let (base, task) = mock_canvas(move |_, path, _| {
+            if path.starts_with("/api/v1/loop") {
+                return MockResponse::json(302, "").header("Location", "/api/v1/loop");
+            }
+            MockResponse::json(200, "<html>Single sign-on</html>")
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        assert!(matches!(session.active_courses(10).await, Err(AppError::Http { status: 502, .. })), "an SSO page is not zero courses");
+        let started = std::time::Instant::now();
+        assert!(session.get_json("/api/v1/loop", &[]).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "redirect loops stop at the hop cap, not the request timeout");
+        task.abort();
+    }
+    #[tokio::test]
+    async fn submission_preflight_requests_can_submit() {
+        let (base, task) = mock_canvas(move |_, path, _| {
+            if path.contains("include%5B%5D=can_submit") || path.contains("include[]=can_submit") {
+                MockResponse::json(200, r#"{"id":"1","name":"Lab","can_submit":true,"submission_types":["online_text_entry"],"submission":{"attempt":0,"workflow_state":"unsubmitted"}}"#)
+            } else {
+                MockResponse::json(200, r#"{"id":"1","name":"Lab","submission_types":["online_text_entry"],"submission":{"attempt":0,"workflow_state":"unsubmitted"}}"#)
+            }
+        })
+        .await;
+        let session = CanvasSession::new(&base, "token").unwrap();
+        let target = EntityRef { kind: "assignment".into(), id: "1".into(), course_id: Some("10".into()), title: "Lab".into(), endpoint: "/api/v1/courses/10/assignments/1".into() };
+        let action = ActionInput { op: "submit".into(), target: target.key(), text: Some("answer".into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() };
+        assert!(session.preflight(&target, &action).await.is_ok(), "real Canvas only returns can_submit when asked");
+        task.abort();
+    }
     use crate::model::OperationResult;
     async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
         use tokio::io::AsyncReadExt;
@@ -1544,6 +1781,26 @@ mod tests {
         assert_eq!(empty["submission_evidence"], "unavailable");
     }
     #[test]
+    fn missing_trusts_canvas_and_skips_excused_and_offline_work() {
+        let past = "2020-01-01T00:00:00Z";
+        let item = |extra: Value| {
+            let mut value = json!({"id":"1","name":"Lab","due_at":past,"submission_types":["online_upload"],"submission":{"workflow_state":"unsubmitted","attempt":null}});
+            for (key, field) in extra.as_object().unwrap() {
+                if key == "submission" {
+                    value["submission"].as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+                } else {
+                    value[key] = field.clone();
+                }
+            }
+            compact_assignment(&value, "10", "Biology")["missing"].as_bool()
+        };
+        assert_eq!(item(json!({})), Some(true), "past due, unsubmitted, Canvas silent: heuristic applies");
+        assert_eq!(item(json!({"submission":{"missing":false}})), Some(false), "Canvas saying not missing wins");
+        assert_eq!(item(json!({"submission":{"excused":true}})), Some(false));
+        assert_eq!(item(json!({"submission_types":["on_paper"]})), Some(false));
+        assert_eq!(item(json!({"submission":{"workflow_state":"pending_review"}})), Some(false), "submitted work awaiting review is not missing");
+    }
+    #[test]
     fn readiness_rejects_future_unlock_and_bad_extension() {
         let target = EntityRef { kind: "assignment".into(), id: "1".into(), course_id: Some("10".into()), title: "Task".into(), endpoint: "/api/v1/courses/10/assignments/1".into() };
         let future = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
@@ -1641,7 +1898,7 @@ mod tests {
         assert_eq!(full["unexpected"], "raw");
     }
     #[tokio::test]
-    async fn activity_scope_pagination_and_completeness_at_budget() {
+    async fn activity_read_stops_at_the_requested_limit_and_says_so() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1652,7 +1909,7 @@ mod tests {
                 let size = stream.read(&mut request).await.unwrap();
                 let request = String::from_utf8_lossy(&request[..size]);
                 let (body, link) = if request.contains("activity_stream") {
-                    let items = (0..RETRIEVAL_BUDGET).map(|index| json!({"id":index,"title":"Activity","context_id":10})).collect::<Vec<_>>();
+                    let items = (0..RETRIEVAL_BUDGET).map(|index| json!({"id":index,"title":"Activity","context_id":10,"created_at":"2026-10-09T12:00:00Z"})).collect::<Vec<_>>();
                     (serde_json::to_string(&items).unwrap(), format!("Link: <http://{}/api/v1/users/self/activity_stream?page=2>; rel=\"next\"\r\n", address))
                 } else {
                     (r#"[{"id":"todo-1","title":"To-do","context_id":10}]"#.to_string(), String::new())
@@ -1662,12 +1919,12 @@ mod tests {
             }
         });
         let session = CanvasSession::new(&format!("http://{}", address), "token").unwrap();
-        let source = session.virtual_collection("new", Some("10"), RETRIEVAL_BUDGET + 1, None).await.unwrap();
+        let source = session.virtual_collection("new", Some("10"), 100, None).await.unwrap();
         task.await.unwrap();
-        assert_eq!(source.items.len(), RETRIEVAL_BUDGET + 1);
+        assert_eq!(source.items.iter().filter(|item| item["kind"] == "activity").count(), 100, "activity is capped at the requested limit, not the 5,000 budget");
         assert!(source.items.iter().any(|item| item["kind"] == "todo"));
-        assert!(source.warnings.iter().any(|warning| warning.contains("activity") && warning.contains("capped")));
-        let envelope = OperationResult { text: "activity".into(), data: Value::Array(source.items), artifacts: Vec::new(), warnings: source.warnings }.envelope();
+        assert!(source.warnings.iter().any(|warning| warning.contains("activity") && warning.contains("truncated at 100")));
+        let envelope = OperationResult { text: "activity".into(), data: Value::Array(source.items), artifacts: Vec::new(), warnings: source.warnings, next_action: None }.envelope();
         assert_eq!(envelope.status, crate::model::OutcomeStatus::Partial);
         assert!(envelope.completeness.truncated);
     }

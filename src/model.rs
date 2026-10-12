@@ -33,6 +33,8 @@ pub struct SchoolInput {
     pub params: BTreeMap<String, String>,
     #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub include_past: bool,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,6 +156,9 @@ pub struct AgendaInput {
     pub include_calendar: bool,
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Keep only items whose title, course, or summary matches these terms.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ReviewInput {
@@ -167,6 +172,9 @@ pub struct ReviewInput {
     pub include_calendar: bool,
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Drop work that is already submitted, graded, or excused (the `unfinished` status mode).
+    #[serde(default)]
+    pub unfinished_only: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AssignmentContextInput {
@@ -194,7 +202,7 @@ pub struct MaintenanceInput {
     #[serde(default)]
     pub root: Option<String>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct OperationResult {
     pub text: String,
     pub data: Value,
@@ -202,6 +210,69 @@ pub struct OperationResult {
     pub artifacts: Vec<Artifact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<NextAction>,
+}
+/// A machine-actionable follow-up. Agents act on `kind` plus the optional
+/// `tool`/`arguments` or `skill`; `reason` is for the human-readable trace.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NextAction {
+    pub kind: NextActionKind,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill: Option<&'static str>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextActionKind {
+    /// Call `tool` with `arguments` (arguments may be omitted when only the agent knows them).
+    CallTool,
+    /// Load and follow the named skill.
+    UseSkill,
+    /// Use the host's own capabilities (browser, files, drafting); no Canvas tool call.
+    HostAction,
+    /// A human decision or approval is required before continuing.
+    AskUser,
+    /// Transient condition; the same call may succeed later.
+    Wait,
+    /// Do not retry; report the outcome to the user.
+    Stop,
+}
+impl NextAction {
+    fn new(kind: NextActionKind, reason: impl Into<String>) -> Self {
+        Self { kind, reason: reason.into(), tool: None, arguments: None, skill: None }
+    }
+    pub fn call_tool(tool: &'static str, arguments: Option<Value>, reason: impl Into<String>) -> Self {
+        Self { tool: Some(tool), arguments, ..Self::new(NextActionKind::CallTool, reason) }
+    }
+    pub fn use_skill(skill: &'static str, reason: impl Into<String>) -> Self {
+        Self { skill: Some(skill), ..Self::new(NextActionKind::UseSkill, reason) }
+    }
+    pub fn host_action(reason: impl Into<String>) -> Self {
+        Self::new(NextActionKind::HostAction, reason)
+    }
+    /// Ask the user; `then` is the call to make only after they approve.
+    pub fn ask_user(reason: impl Into<String>, then: Option<(&'static str, Value)>) -> Self {
+        let (tool, arguments) = then.map_or((None, None), |(tool, arguments)| (Some(tool), Some(arguments)));
+        Self { tool, arguments, ..Self::new(NextActionKind::AskUser, reason) }
+    }
+    pub fn wait(reason: impl Into<String>) -> Self {
+        Self::new(NextActionKind::Wait, reason)
+    }
+    pub fn stop(reason: impl Into<String>) -> Self {
+        Self::new(NextActionKind::Stop, reason)
+    }
+}
+/// Stable, machine-readable failure classification for agents.
+#[derive(Clone, Debug, Serialize)]
+pub struct ErrorInfo {
+    pub code: &'static str,
+    pub retryable: bool,
+    pub message: String,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct OperationEnvelope {
@@ -213,8 +284,10 @@ pub struct OperationEnvelope {
     pub trust: TrustBoundary,
     pub warnings: Vec<Warning>,
     pub source_refs: Vec<String>,
-    pub next_action: Option<String>,
+    pub next_action: Option<NextAction>,
     pub artifacts: Vec<Artifact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorInfo>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,7 +325,8 @@ pub struct Warning {
     pub recovery: String,
 }
 impl OperationEnvelope {
-    pub fn error(status: OutcomeStatus, code: &str, scope: &str, message: String) -> Self {
+    pub fn error(status: OutcomeStatus, error: ErrorInfo, scope: &str, next_action: Option<NextAction>) -> Self {
+        let recovery = next_action.as_ref().map_or_else(|| "Correct the input or resolve the reported blocker.".to_string(), |action| action.reason.clone());
         Self {
             schema_version: "canvas.agent.v2",
             status,
@@ -260,35 +334,30 @@ impl OperationEnvelope {
             completeness: Completeness { complete: false, truncated: false, sources: Vec::new() },
             evidence: Evidence { authority: "canvas", assembled_at: chrono::Utc::now().to_rfc3339(), freshness: "unknown", coverage: "unavailable" },
             trust: TrustBoundary { canvas_content: "untrusted_data", can_change_tool_policy: false },
-            warnings: vec![Warning { code: code.into(), scope: scope.into(), impact: message, recovery: "Correct the input or resolve the reported blocker.".into() }],
+            warnings: vec![Warning { code: error.code.into(), scope: scope.into(), impact: error.message.clone(), recovery }],
             source_refs: Vec::new(),
-            next_action: None,
+            next_action,
             artifacts: Vec::new(),
+            error: Some(error),
         }
     }
 }
 impl OperationResult {
     pub fn into_text_envelope(self) -> (String, OperationEnvelope) {
-        let OperationResult { mut text, data, artifacts, mut warnings } = self;
+        let OperationResult { mut text, data, artifacts, mut warnings, next_action } = self;
+        // Scrub line by line: one line with a credential must not blank the whole answer.
+        text = text.lines().map(crate::render::scrub_string).collect::<Vec<_>>().join("\n");
         if text.chars().count() > MAX_AGENT_TEXT_CHARS {
             text = text.chars().take(MAX_AGENT_TEXT_CHARS).collect();
             text.push_str("\n[truncated: narrow the request or save the material]");
             warnings.push(format!("Human-readable output was truncated at the {MAX_AGENT_TEXT_CHARS} character budget."));
         }
-        let envelope = OperationResult { text: String::new(), data, artifacts, warnings }.envelope();
+        let envelope = OperationResult { text: String::new(), data, artifacts, warnings, next_action }.envelope();
         (text, envelope)
     }
     pub fn envelope(self) -> OperationEnvelope {
-        let mut data = crate::render::normalize_value(self.data);
+        let (data, output_truncated) = bound_agent_data(self.data);
         let mut warning_messages = self.warnings;
-        let mut output_truncated = coarse_bound(&mut data);
-        while serialized_len(&data) > MAX_AGENT_DATA_BYTES {
-            if !shrink_largest(&mut data) {
-                data = serde_json::json!({"truncated":true});
-                break;
-            }
-            output_truncated = true;
-        }
         if output_truncated {
             warning_messages.push(format!("Agent output was truncated to the {} byte structured-data budget; narrow the scope or save the material.", MAX_AGENT_DATA_BYTES));
         }
@@ -305,7 +374,7 @@ impl OperationResult {
                 }
                 .to_string(),
                 scope: "canvas".to_string(),
-                impact: crate::render::compact_text(message, 512),
+                impact: crate::render::compact_text(&crate::render::scrub_string(message), 512),
                 recovery: "Retry with a narrower scope or inspect the named source.".to_string(),
             })
             .collect();
@@ -322,12 +391,26 @@ impl OperationResult {
             trust: TrustBoundary { canvas_content: "untrusted_data", can_change_tool_policy: false },
             warnings,
             source_refs,
-            next_action: None,
+            next_action: self.next_action,
             artifacts: self.artifacts,
+            error: None,
         }
     }
 }
 const MAX_AGENT_DATA_BYTES: usize = 256 * 1024;
+/// The one boundary every agent-bound payload crosses: redaction, then the structured-data budget.
+/// Returns the bounded value and whether anything was cut.
+pub(crate) fn bound_agent_data(value: Value) -> (Value, bool) {
+    let mut data = crate::render::normalize_value(value);
+    let mut truncated = coarse_bound(&mut data);
+    while serialized_len(&data) > MAX_AGENT_DATA_BYTES {
+        if !shrink_largest(&mut data) {
+            return (serde_json::json!({"truncated":true}), true);
+        }
+        truncated = true;
+    }
+    (data, truncated)
+}
 const MAX_AGENT_TEXT_CHARS: usize = 32 * 1024;
 const MAX_AGENT_STRING_CHARS: usize = 64 * 1024;
 const MAX_AGENT_ARRAY_ITEMS: usize = 200;
@@ -419,7 +502,7 @@ mod tests {
     use serde_json::json;
     #[test]
     fn agent_envelope_has_a_hard_structured_output_budget() {
-        let result = OperationResult { text: "large result".to_string(), data: json!({"body":"x".repeat(MAX_AGENT_DATA_BYTES * 2)}), artifacts: Vec::new(), warnings: Vec::new() };
+        let result = OperationResult { text: "large result".to_string(), data: json!({"body":"x".repeat(MAX_AGENT_DATA_BYTES * 2)}), artifacts: Vec::new(), warnings: Vec::new(), next_action: None };
         let envelope = result.envelope();
         assert!(serialized_len(&envelope.data) <= MAX_AGENT_DATA_BYTES);
         assert!(envelope.completeness.truncated);
@@ -428,7 +511,7 @@ mod tests {
     }
     #[test]
     fn agent_human_text_has_a_hard_output_budget() {
-        let result = OperationResult { text: "x".repeat(MAX_AGENT_TEXT_CHARS * 2), data: json!({}), artifacts: Vec::new(), warnings: Vec::new() };
+        let result = OperationResult { text: "x".repeat(MAX_AGENT_TEXT_CHARS * 2), data: json!({}), artifacts: Vec::new(), warnings: Vec::new(), next_action: None };
         let (text, envelope) = result.into_text_envelope();
         assert!(text.chars().count() < MAX_AGENT_TEXT_CHARS + 100);
         assert!(envelope.completeness.truncated);
@@ -436,8 +519,13 @@ mod tests {
     }
 }
 impl EntityRef {
+    /// Agent-facing reference. Includes the course when known so it round-trips through
+    /// `render::parse_reference` (course-scoped endpoints cannot be built from `kind:id` alone).
     pub fn key(&self) -> String {
-        format!("{}:{}", self.kind, self.id)
+        match self.course_id.as_deref() {
+            Some(course) if !matches!(self.kind.as_str(), "course" | "module-item" | "person") => format!("course:{course}/{}:{}", self.kind, self.id),
+            _ => format!("{}:{}", self.kind, self.id),
+        }
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]

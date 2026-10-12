@@ -1,0 +1,18 @@
+{
+  "name": "canvas-for-agents",
+  "owner": {
+    "name": "Canvas for Agents contributors",
+    "url": "https://github.com/austinintelligence/Canvas-For-Agents"
+  },
+  "metadata": {
+    "description": "Canvas LMS tools and skills for AI agents."
+  },
+  "plugins": [
+    {
+      "name": "canvas-lms",
+      "source": "./",
+      "description": "Trustworthy Canvas status, assignment context, and approval-gated changes for students.",
+      "category": "education"
+    }
+  ]
+}
