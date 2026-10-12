@@ -22,7 +22,10 @@ fn canvas(home: &std::path::Path, base: &str, writes: bool, args: &[&str]) -> Ru
 }
 
 fn temp() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("canvas-w-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    // A counter, not the clock: macOS time has microsecond resolution and tests run in parallel.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("canvas-w-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -41,9 +44,9 @@ fn text_submission_is_previewed_gated_committed_once_and_verified() {
     let home = temp();
     let prepared = canvas(&home, &mock.base, false, &["prepare", "submit", "a101", "--text", "My lab report.\n\nResults section."]);
     assert_eq!(prepared.code, 0, "{}", prepared.stdout);
-    assert!(prepared.stdout.contains("PREVIEW (nothing has changed in Canvas)"), "{}", prepared.stdout);
+    assert!(prepared.stdout.contains("PREVIEW (Canvas unchanged)"), "{}", prepared.stdout);
     assert!(prepared.stdout.contains("attempt: 1 of 2"), "{}", prepared.stdout);
-    assert!(prepared.stdout.contains("writes are OFF"), "{}", prepared.stdout);
+    assert!(prepared.stdout.contains("Writes are OFF"), "{}", prepared.stdout);
     assert!(mock.fixture().posts.is_empty(), "prepare never writes");
     let (token, summary) = commit_args(&prepared.stdout);
     assert_eq!(summary, "submit a101 text 5 words");
@@ -57,7 +60,7 @@ fn text_submission_is_previewed_gated_committed_once_and_verified() {
 
     let done = canvas(&home, &mock.base, true, &["commit", &token, &summary]);
     assert_eq!(done.code, 0, "{}", done.stdout);
-    assert!(done.stdout.contains("DONE") && done.stdout.contains("attempt 1 is in Canvas"), "{}", done.stdout);
+    assert!(done.stdout.contains("DONE") && done.stdout.contains("attempt 1 in Canvas"), "{}", done.stdout);
     assert_eq!(mock.fixture().posts.len(), 1);
     assert!(mock.fixture().posts[0].contains("<p>My lab report.</p><p>Results section.</p>"), "{:?}", mock.fixture().posts);
 
@@ -92,7 +95,7 @@ fn a_rejected_write_says_nothing_changed() {
     let (token, summary) = commit_args(&prepared.stdout);
     let rejected = canvas(&home, &mock.base, true, &["commit", &token, &summary]);
     assert_eq!(rejected.code, 2, "{}", rejected.stdout);
-    assert!(rejected.stdout.contains("nothing was changed"), "{}", rejected.stdout);
+    assert!(rejected.stdout.contains("nothing changed"), "{}", rejected.stdout);
 }
 
 #[test]
@@ -130,7 +133,7 @@ fn replies_go_to_graded_discussions_and_quizzes_are_refused() {
     assert!(summary.starts_with("reply d301"), "{summary}");
     let done = canvas(&home, &mock.base, true, &["commit", &token, &summary]);
     assert_eq!(done.code, 0, "{}", done.stdout);
-    assert!(done.stdout.contains("reply e9 is posted"), "{}", done.stdout);
+    assert!(done.stdout.contains("reply e9 posted"), "{}", done.stdout);
 
     let read_only = Command::new(env!("CARGO_BIN_EXE_canvas")).args(["commit", "p_00000000000000000000", "x"]).env("CANVAS_HOME", &home).env("CANVAS_BASE_URL", &mock.base).env("CANVAS_ACCESS_TOKEN", "t").output().unwrap();
     assert_eq!(read_only.status.code(), Some(8));

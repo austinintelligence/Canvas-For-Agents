@@ -131,7 +131,7 @@ fn route(f: &mut Fixture, method: &str, target: &str, headers: &str, body: &str)
                 return ok(json!({"data":null,"errors":[{"message":"boom"}]}));
             }
             // Aliased per-course query: `c0: course(id: "1") { ...C }`.
-            let wanted: Vec<(String, String)> = body.split("course(id: \\\"").skip(1).filter_map(|rest| rest.split("\\\"").next().map(str::to_string)).enumerate().map(|(i, id)| (format!("c{i}"), id)).collect();
+            let wanted: Vec<(String, String)> = body.split("course(id:\\\"").skip(1).filter_map(|rest| rest.split("\\\"").next().map(str::to_string)).enumerate().map(|(i, id)| (format!("c{i}"), id)).collect();
             let mut courses = serde_json::Map::new();
             for (alias, course) in wanted.iter().filter(|(_, id)| id == "1" || id == "2") {
                 let course = course.as_str();

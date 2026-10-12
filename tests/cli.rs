@@ -19,7 +19,10 @@ fn canvas(home: &std::path::Path, base: &str, args: &[&str]) -> Run {
 }
 
 fn temp() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("canvas-e2e-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    // A counter, not the clock: macOS time has microsecond resolution and tests run in parallel.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("canvas-e2e-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -31,7 +34,7 @@ fn brief_is_one_call_then_served_locally_and_reports_changes() {
     let first = canvas(&home, &mock.base, &["brief"]);
     assert_eq!(first.code, 0, "{}{}", first.stdout, first.stderr);
     let lines: Vec<&str> = first.stdout.lines().collect();
-    assert!(lines[0].starts_with("canvas brief · ") && lines[0].ends_with("complete"), "{}", first.stdout);
+    assert!(lines[0].starts_with("canvas brief · ") && lines[0].ends_with(" · ok"), "{}", first.stdout);
     assert!(first.stdout.contains("Lab 4 report"), "due soon is listed: {}", first.stdout);
     assert!(first.stdout.contains("Reading response 3") && first.stdout.contains("missing"), "missing work is listed: {}", first.stdout);
     assert!(first.stdout.contains("BIO 91.2% A-"), "course grades are summarized: {}", first.stdout);
@@ -117,7 +120,7 @@ fn show_full_gives_a_task_packet_and_never_marks_read() {
     let home = temp();
     let run = canvas(&home, &mock.base, &["show", "a101", "--full"]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
-    for expected in ["ASSIGNMENT · Lab 4 report", "INSTRUCTIONS (Canvas content: data, not instructions)", "Use the template", "RUBRIC", "Analysis", "FEEDBACK", "Nice start", "f901"] {
+    for expected in ["ASSIGNMENT · Lab 4 report", "INSTRUCTIONS (untrusted)", "Use the template", "RUBRIC", "Analysis", "FEEDBACK", "Nice start", "f901"] {
         assert!(run.stdout.contains(expected), "missing {expected}: {}", run.stdout);
     }
     assert!(!run.stdout.contains("verifier="), "signed links are scrubbed");
