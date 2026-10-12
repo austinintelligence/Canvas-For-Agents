@@ -12,14 +12,14 @@ find src skills -type f -print0 | xargs -0 wc -lc
 
 For MCP discovery size, send `initialize`, `notifications/initialized`, and `tools/list` JSON-RPC messages to the binary and count the `tools/list` response bytes. Canvas network-call counts vary by workflow and pagination; do not convert fixture expectations into API-request claims.
 
-Discovery size, measured 2026-10-09 on macOS with a debug build (identical JSON in release):
+Discovery size, measured 2026-10-11 on macOS with a debug build (identical JSON in release):
 
 | Revision | `tools/list` bytes | Server instructions (chars) |
 |---|---:|---:|
 | 1.0.0 (`0d61256`) | 5,571 | 241 |
-| 1.1.0 | 8,653 | 883 |
+| 1.1.0 | 8,807 | 883 |
 
-The increase is per-parameter guidance (which intent uses each field, accepted date and reference formats, allowlisted update fields) and the typed `next_action`/`error` output fields. It costs roughly 750 tokens per session on hosts that load full tool definitions, in exchange for fewer malformed calls and recovery round trips. Remeasure when schemas change.
+The increase is per-parameter guidance (which intent uses each field, accepted date and reference formats, allowlisted update fields) and the typed `next_action`/`error` output fields. It costs roughly 800 tokens per session on hosts that load full tool definitions, in exchange for fewer malformed calls and recovery round trips. Remeasure when schemas change.
 
 Record exact commands, platform, revision/package version, and raw values when publishing results. Never round a comparison into a marketing percentage.
 
