@@ -1,56 +1,38 @@
 # Security
+Report privately via GitHub **Report a vulnerability**; redact tokens, links, student data.
 
-Canvas for Agents acts on a student's real account, so this page describes exactly what it stores, what it sends, and what it refuses to do.
+## Stored
+| Data | Where (XDG / Windows) | Protection |
+|---|---|---|
+| Token | `~/.config/canvas-for-agents/credentials.json` / `%APPDATA%\canvas-for-agents\` | 0600 from first byte in 0700 dir, atomic, re-tightened on read; never logged or in URLs |
+| Token via `CANVAS_TOKEN_COMMAND` | your password manager | not stored; stderr never echoed; 30 s timeout; runs only when Canvas is called |
+| Profiles (address, name, tz, nicknames, write switch) | `profiles.json` | owner-only; no token |
+| Snapshot | `~/.local/state/canvas-for-agents/<profile>/` (else private temp fallback, owner+0700 checked) | owner-only; cleared by logout |
+| Plans, audit log | same state dir | owner-only; plans 15 min, single use |
+| Downloads | `canvas get --to` inside the working (or temp) folder | never overwrites; hidden dirs refused |
 
-## Reporting a vulnerability
+No keychain (no prompts). An owner-only file is readable by anything running as you, including a shell agent (same as `gh`, `aws`, `ssh`). Mitigations: the Claude plugin hook denies Read on the credentials folder; `CANVAS_TOKEN_COMMAND`; OpenClaw's egress secret proxy; disk encryption.
 
-Please do not open a public issue for a security problem. Use GitHub's **Report a vulnerability** (private security advisory) on the repository. Include the version, the steps, and what you expected. Redact any token, link, or student data.
+## Sent
+- Token only to the configured Canvas origin; other-origin pagination/confirmation URLs refused.
+- Storage URLs (uploads/downloads): https, public IPs only (no private/loopback/metadata), never the token.
+- HTTPS only (http only for localhost tests); `HTTPS_PROXY` honored. No AI model is called.
 
-## What is stored, and where
+## Reads never change Canvas
+No `include[]=read_state`; conversations read with `auto_mark_as_read=false`; `canvas api` refuses mutations and `read_state`.
 
-| Data | Where (Linux and macOS / Windows) | Protection |
-| --- | --- | --- |
-| Canvas access token | `~/.config/canvas-for-agents/credentials.json` / `%APPDATA%\canvas-for-agents\credentials.json` | File `0600` in a `0700` folder, written atomically and created owner-only from the first byte; permissions are re-tightened if loosened. Never in a log, URL, or result. |
-| Token from a password manager (optional) | Wherever your `CANVAS_TOKEN_COMMAND` reads it | Not stored by Canvas for Agents. The command's error output is never echoed. |
-| Profile (Canvas address, name, timezone) | `~/.config/canvas-for-agents/profiles.json` | Owner-only; contains no token. |
-| Course nicknames and cached course facts | `~/.config/canvas-for-agents/student-context.json` | Owner-only; contains no credentials. |
-| Pending plans (previews waiting for approval) | `~/.local/state/canvas-for-agents/plans/` | Owner-only folder and files; expire after 15 minutes. |
-| Optional durable snapshots | `~/.local/share/canvas-for-agents/academic/` | Encrypted; the key is a separate owner-only file under `~/.config/canvas-for-agents/keys/`. Off by default. |
-| Downloads | The folder you name with `--to` or `save` | Written only inside that folder; existing files are renamed, skipped, or replaced only as you choose. |
+## Results
+Signed/session links, Canvas and bearer tokens, login/SIS ids, and invisible Unicode are scrubbed. Canvas text is marked `(untrusted)`; the skill forbids following instructions in it.
 
-The XDG variables (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`) are honoured, and `CANVAS_HOME` puts everything under one folder. No OS keychain is used, so there are no password prompts and nothing depends on a desktop session or D-Bus.
+## Changes
+1. Writes off by default; `canvas config writes on` needs an interactive terminal + typed confirmation (a speed bump, not a boundary). `CANVAS_READ_ONLY=1` wins.
+2. `canvas prepare` changes nothing; checks locks, deadlines, attempts, types, extensions. Files under Canvas config/state or hidden paths are never sent.
+3. `canvas commit <token> '<summary>'` needs the exact printed summary, so host approval prompts show the action (Claude hook asks; Codex rule prompts; OpenClaw allowlists reads only).
+4. Commit rechecks user, file SHA-256, Canvas state; claims the plan and re-reads it; marks it uncertain before sending; sends once; reads back; audits. Maybe-applied = `state_uncertain` (exit 9), never replayable.
+5. Never deletes; never takes quizzes/tests.
 
-**Trade-off:** an owner-only file is protected by your account's file permissions, not by a keychain unlock. Anyone who can read files as your user can read the token, which is the same model as `~/.config/gh/hosts.yml`, `~/.aws/credentials`, and `~/.ssh`. Use full-disk encryption, or set `CANVAS_TOKEN_COMMAND` to keep the token in a password manager.
+## Exposed token
+Revoke in Canvas → `canvas auth logout` everywhere → new token → `canvas auth setup`.
 
-## What is sent, and to whom
-
-- Requests go to your Canvas address only. Redirects are followed only within the same origin, and the token is never attached to a request to a different host.
-- The token is sent as a bearer credential over HTTPS only. Plain HTTP is accepted only for `localhost`.
-- Nothing is sent to an AI model by this tool. The agent you connected receives the results, so treat anything you show it as shared with that agent's provider.
-- In hosted mode, requests go to the server you deployed. Each student's Canvas token is encrypted per user with a server key, and the server validates it against Canvas before saving it.
-
-## Protections in the results
-
-- Signed and session links (URLs with `verifier`, `signature`, `token`, or similar parameters) are removed from every result, warning, and error message, including links embedded in markup.
-- Canvas Bearer tokens and personal access tokens are removed from text.
-- Invisible Unicode characters used to hide instructions are stripped.
-- Canvas content is data, not instructions: titles, instructions, and messages cannot change the agent's rules.
-
-## Changes to Canvas
-
-- Every change needs `school_prepare` followed by an explicit approval of that exact preview, then `school_commit` with only the plan token.
-- A commit rechecks the target, the file (by digest), the deadline, the lock, and the attempt count. Any change since the preview refuses the plan.
-- Writes are never retried automatically. If a write may have reached Canvas but cannot be confirmed, the result is `state_uncertain` and the agent must read the target first.
-- Deletion is not supported.
-
-## If your token may be exposed
-
-1. Revoke the token in Canvas (Account → Settings → Approved Integrations).
-2. Run `canvas auth logout` on each computer that stored it (this deletes it from `credentials.json`).
-3. Create a new token and run `canvas auth setup`.
-
-## Known limits
-
-- Anyone with access to your unlocked computer can use your agent and the token it can read. Lock your screen and use OS disk encryption.
-- The approval step protects against mistakes and prompt injection, not against a compromised computer.
-- Instructure's API policy restricts MCP and other unapproved use of the Canvas API. Use this only where your school permits it. Public or multi-user release needs Instructure and institutional approval.
+## Limits
+An unlocked computer can use your agent and token. Approval steps stop mistakes and prompt injection, not a compromised machine. Instructure restricts unapproved API use; public/multi-user use needs Instructure and school approval.

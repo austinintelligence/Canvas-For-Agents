@@ -1,0 +1,6 @@
+interface:
+  display_name: "Canvas for Agents"
+  short_description: "What's due, grades, and safe Canvas actions"
+  default_prompt: "Use $canvas-lms to tell me what is due this week and anything missing."
+policy:
+  allow_implicit_invocation: true

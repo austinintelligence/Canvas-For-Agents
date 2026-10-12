@@ -1,18 +1,1 @@
-{
-  "name": "canvas-for-agents",
-  "owner": {
-    "name": "Canvas for Agents contributors",
-    "url": "https://github.com/austinintelligence/Canvas-For-Agents"
-  },
-  "metadata": {
-    "description": "Canvas LMS tools and skills for AI agents."
-  },
-  "plugins": [
-    {
-      "name": "canvas-lms",
-      "source": "./",
-      "description": "Trustworthy Canvas status, assignment context, and approval-gated changes for students.",
-      "category": "education"
-    }
-  ]
-}
+{"name":"canvas-for-agents","owner":{"name":"Canvas for Agents contributors","url":"https://github.com/austinintelligence/Canvas-For-Agents"},"metadata":{"description":"Canvas LMS for AI agents: one fast CLI plus skills."},"plugins":[{"name":"canvas-lms","source":"./","description":"A student's Canvas through the canvas CLI: due work, grades, changes, and approval-gated submissions.","category":"education"}]}
