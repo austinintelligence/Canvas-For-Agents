@@ -1,59 +1,65 @@
 # Working on Canvas for Agents
 
-Guidance for anyone changing this repository, human or coding agent. User-facing setup lives in [INSTALL.md](INSTALL.md); the product contract lives in [SPEC.md](SPEC.md).
+Guidance for anyone changing this repository, human or coding agent. Users start at [docs/guide.md](docs/guide.md). The design is in [docs/architecture.md](docs/architecture.md).
 
 ## Commands
 
 ```bash
 cargo build --locked
-cargo test --locked                                   # unit + mock-Canvas integration tests
-cargo test --locked --features hosted                 # include the Vercel server
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo fmt                                             # rustfmt.toml: max_width = 400 (long lines are the house style)
-cargo run --quiet -- maintain --root .                # manifests, skills, no credentials; exits 1 on failure
-claude plugin validate .                              # Claude Code plugin + marketplace manifests
+cargo test --locked                                    # unit tests + end-to-end tests against a mock Canvas
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt                                              # rustfmt.toml: long lines are the house style
+claude plugin validate .                               # Claude Code marketplace + plugin manifests
+scripts/gen-reference.sh                               # regenerate docs/reference.md after changing the CLI
 ```
 
-There is no hosted CI. Run all of the commands above before every commit and pull request; `scripts/package.sh` repeats them on a clean staged copy.
+There is no hosted CI. Run all of these before every commit.
 
-Tests never touch a real Canvas account. Use `src/test_support.rs`: `mock_canvas(|method, path, body| MockResponse::json(200, "..."))` serves a stateful fake Canvas on 127.0.0.1, and `TempDir` gives a self-deleting plan directory. `src/app.rs` tests show a full prepare → commit flow against it.
+Tests never touch a real Canvas account. `tests/mock/mod.rs` is a stateful fake Canvas (REST and GraphQL) on loopback. `tests/cli.rs` and `tests/writes.rs` run the real binary against it and check output, request counts, exit codes, and the full prepare → commit flow.
+
+Live checks against a real account are read-only and manual (`scripts/bench.sh`). Never write to a real school account from a test.
 
 ## Layout
 
 | Path | Owns |
 |---|---|
-| `src/mcp.rs` | The three tool schemas and descriptions, server instructions, dispatch, input hygiene, and `classify_error` (error code, retryability, `next_action`) |
-| `src/model.rs` | Inputs, the `canvas.agent.v2` envelope, `NextAction`, `ErrorInfo`, output budgets |
-| `src/app.rs` | `AppError`, read workflows (status, search, changes, context, resources, profile), target and course resolution, prepare/commit, and the CLI |
-| `src/canvas.rs` | Canvas HTTP: pagination, retries and rate limits, caches, reads and writes, uploads, readback |
-| `src/render.rs` | HTML to text, redaction (`scrub_string`), references, file names, compact projections |
-| `src/academic.rs`, `src/academic_store.rs` | Snapshot IR, fingerprints, semantic diff, typo-tolerant index, local or hosted snapshot storage |
-| `src/assignment.rs` | The `canvas.assignment-task.v1` task packet and deliverable routing |
-| `src/plan_store.rs` | Plan records, atomic claims, uncertainty markers (files locally, Upstash hosted) |
-| `src/hosted_auth.rs`, `src/http.rs`, `api/mcp.rs` | Hosted OAuth, JSON-RPC framing, the Vercel entry point |
-| `src/config.rs`, `src/context.rs` | Profiles, XDG folders, remembered course nicknames; `src/credentials.rs` owns the token file and `CANVAS_TOKEN_COMMAND` |
-| `skills/` | Host-neutral agent skills (`school`, `canvas-setup`) |
-| `.claude-plugin/`, `.codex-plugin/`, `.mcp.json` | Host plugin manifests; keep them free of personal names |
+| `src/cli.rs` | Every command and flag. The single source for `--help`, `canvas guide`, and the skill drift test |
+| `src/lib.rs` | Dispatch, output rendering, exit codes |
+| `src/sync.rs` | Freshness planner, single-flight sync, change detection (`record_changes`), consumer cursors |
+| `src/store.rs` | Snapshot load/save, temp-folder fallback, sync lock |
+| `src/model.rs` | Typed snapshot (`Course`, `Work`, `Sub`, …) and `Ref` parsing |
+| `src/state.rs` | The one classifier for missing/overdue/open/submitted/graded/excused/done, and grade weight |
+| `src/canvas/http.rs` | HTTP: same-origin token, retries for reads only, rate-limit pacing, uploads/downloads with SSRF checks |
+| `src/canvas/fetch.rs` | Canvas reads → model (GraphQL dashboard, REST fallback, planner ETag) |
+| `src/canvas/write.rs`, `src/plan.rs` | Write ops (preflight, apply, verify), plans, commit, audit |
+| `src/views/` | `brief`, `due`, `grades`, `changes`, `show`, `get`, `find`, `course` |
+| `src/out.rs` | The `View` model and its text/json/tsv encoders |
+| `src/redact.rs`, `src/html.rs` | Scrubbing and HTML-to-text |
+| `src/integrate.rs`, `src/admin.rs`, `src/auth.rs` | Skill install and Codex rules, guide/doctor/config/api, sign-in |
+| `skills/canvas-lms/` | The one skill for every host (compiled into the binary) |
+| `commands/`, `hooks/`, `.claude-plugin/` | Claude Code plugin pieces |
+| `.codex-plugin/`, `.agents/plugins/` | Codex plugin and marketplace |
 
 ## Invariants (do not weaken)
 
-- **Reads never write.** `school` is read-only; `school_prepare` never writes; only `school_commit` writes, and only from a plan token.
-- **Commit honesty.** A write that may have reached Canvas is `state_uncertain` and is never retried automatically. Once any write lands, every later failure must report what was completed (`AppError::CommitIncomplete`). Never turn a verified write into a plain error.
-- **Commit errors are never `retryable`**, without exception. `classify_error` enforces this structurally; keep the tests in `mcp.rs` passing.
-- **Unknown stays unknown.** Missing evidence is not "unsubmitted", "absent", or "nothing due". Partial or scoped refreshes never advance the semantic baseline, and only the `changes` intent advances it.
-- **Canvas content is untrusted data.** Everything Canvas returns goes through `render::normalize_value` and `scrub_string` before an agent sees it.
-- **Same origin only.** The bearer token goes only to the Canvas origin. Raw reads stay under `/api/`, checked after URL normalization.
-- **No credentials anywhere** in source, fixtures, logs, URLs, or bundles. Build test tokens at runtime; `maintain` scans for token-shaped literals.
+- **Only `canvas commit` writes to Canvas.** No read path may mutate Canvas state, including read state, module progress, or views. New read parameters must be side-effect-free.
+- **Commit honesty.** Mark the plan uncertain before sending. Never retry a write. A write that may have landed is `state_uncertain` (exit 9) and can never be replayed. Never turn a verified write into an error.
+- **The summary binds the approval.** `commit` must require the exact summary printed by `prepare`, and summaries must stay shell-safe.
+- **Writes stay off by default.** Turning them on needs an interactive terminal.
+- **Unknown stays unknown.** A source that failed is reported as `PARTIAL` with its reason, never as empty. The first sync of a source records no changes.
+- **Same origin for the token.** The bearer token goes only to the configured Canvas origin. Storage hosts get no token and must be public https.
+- **Everything shown passes through `redact::scrub_string`.**
+- **No credentials anywhere** in source, fixtures, or logs. Build token-shaped test strings at runtime.
 
-## Extending the agent contract
+## Extending
 
-- **New error:** add an `AppError` variant, then map it in `classify_error` to a stable `snake_case` code, `retryable`, and a `NextAction`. Add it to the table in SPEC.md. Codes are API: don't rename them.
-- **New `school` intent or field:** update the schema and its descriptions in `mcp.rs` (agents choose arguments from these), the dispatcher in `call_school`, `skills/school/SKILL.md`, and SPEC.md.
-- **References:** emit `EntityRef::key()` or `course:<id>/<kind>:<id>`. Every reference you emit must parse with `render::parse_reference` (round-trip test in `render.rs`).
-- **Limits:** when truncating, push `truncation_warning(...)` so the envelope reports `truncated` with the true total.
+- **New command or flag:** edit `src/cli.rs`, add a view that returns a `View`, then run `scripts/gen-reference.sh`. If agents should use it, mention it in `skills/canvas-lms/SKILL.md`. The drift test fails if the skill names a command or flag that does not exist.
+- **New error:** add a `Code` with a stable `snake_case` name and an exit code in `src/err.rs`, and document it in `canvas guide errors`. Codes are API; don't rename them.
+- **New Canvas source:** add a `Source` with a default max age in `sync.rs`, fetch it in `canvas/fetch.rs` straight into typed structs, and cover it in the mock.
+- **New write op:** add an `Op` with preflight, apply, and verify in `canvas/write.rs`, a summary in `plan.rs`, and an end-to-end test in `tests/writes.rs`.
 
 ## Style
 
-- Match the surrounding code: long single-line expressions, `json!` for agent-facing data, `?` with typed `AppError`s, and no `unwrap` on Canvas data.
-- Comments explain *why* (Canvas quirks, safety reasons), not what.
-- Commit messages: imperative summary, then a bullet list of user-visible effects.
+- Match the surrounding code: long single-line expressions and early returns, typed `serde` structs for Canvas data, and no `unwrap` on Canvas data.
+- Comments explain *why* (Canvas quirks, safety), not what.
+- Commit messages: an imperative summary, then the user-visible effects.

@@ -149,3 +149,23 @@ fn get_downloads_files_without_printing_signed_links() {
     let again = canvas(&home, &mock.base, &["get", "f901", "--to", dest.to_str().unwrap()]);
     assert!(again.stdout.contains("Lab4 template (2).docx"), "never overwrites by default: {}", again.stdout);
 }
+
+/// `cargo test --release --test cli warm_brief_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn warm_brief_timing() {
+    let mock = Canvas::start(Fixture::default());
+    let home = temp();
+    assert_eq!(canvas(&home, &mock.base, &["brief"]).code, 0);
+    let before = mock.requests();
+    let mut times: Vec<f64> = (0..30)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            assert_eq!(canvas(&home, &mock.base, &["brief", "--peek"]).code, 0);
+            started.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    assert_eq!(mock.requests(), before);
+    println!("warm brief: median {:.1} ms, p95 {:.1} ms, 0 requests", times[15], times[28]);
+}

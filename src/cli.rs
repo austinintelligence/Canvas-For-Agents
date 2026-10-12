@@ -14,7 +14,7 @@ pub struct Cli {
 
 #[derive(Args, Debug, Clone)]
 pub struct Global {
-    /// Output: text (default, compact), json, or tsv (first table only)
+    /// Output: text (default, compact), json, or tsv (tables, tab-separated)
     #[arg(long, global = true, value_enum, env = "CANVAS_FORMAT", default_value = "text")]
     pub format: FormatArg,
     /// Shorthand for --format json
