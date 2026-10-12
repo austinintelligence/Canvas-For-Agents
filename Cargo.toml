@@ -1,53 +1,27 @@
 [package]
 name = "canvas-lms-agent"
-version = "1.1.0"
+version = "2.0.0-dev"
 edition = "2024"
-rust-version = "1.88"
-description = "Canvas LMS shaped for agents: search, understand, save, and safely act on coursework and course content."
+rust-version = "1.89"
+description = "A student's Canvas LMS for AI agents: one fast CLI with a local academic snapshot, built for Claude Code, Codex, and OpenClaw."
 license = "MIT"
+repository = "https://github.com/austinintelligence/Canvas-For-Agents"
 default-run = "canvas"
 
 [[bin]]
 name = "canvas"
 path = "src/main.rs"
 
-[[bin]]
-name = "mcp"
-path = "api/mcp.rs"
-required-features = ["hosted"]
-
-[[bin]]
-name = "canvas-eval"
-path = "src/bin/canvas-eval.rs"
-required-features = ["eval"]
-
-[features]
-default = []
-eval = []
-hosted = ["dep:vercel_runtime"]
-
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-chrono-tz = "0.10"
-chacha20poly1305 = "0.10"
-base64 = "0.22"
-directories = "6.0"
-futures-util = "0.3"
-http-body-util = "0.1"
-mime_guess = "2.0"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
-rmcp = { version = "3.1.3", default-features = false, features = ["server", "transport-io"] }
-scraper = "0.27"
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env"] }
+getrandom = "0.3"
+jiff = "0.2"
+rpassword = "7.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-rpassword = "7.5"
-thiserror = "2.0"
-tokio = { version = "1.48", default-features = false, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
-uuid = { version = "1.18", features = ["v4"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 url = "2.5"
-vercel_runtime = { version = "2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
@@ -57,3 +31,7 @@ codegen-units = 1
 lto = "thin"
 panic = "abort"
 strip = "symbols"
+
+[dev-dependencies]
+jiff = "0.2"
+serde_json = "1.0"

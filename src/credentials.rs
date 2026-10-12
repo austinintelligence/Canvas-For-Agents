@@ -7,14 +7,12 @@
 //!    model `gh`, `aws`, and `ssh` use. On Windows the per-user profile folder provides the isolation.
 //!
 //! `CANVAS_ACCESS_TOKEN` (with `CANVAS_BASE_URL`) is handled by `config::load_active` and wins over both.
-use crate::app::AppError;
+use crate::err::{Code, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use uuid::Uuid;
 
 const FILE_NAME: &str = "credentials.json";
 
@@ -29,7 +27,7 @@ pub fn path() -> Option<PathBuf> {
 }
 
 /// The token for `profile`, from `CANVAS_TOKEN_COMMAND` when set, otherwise the credentials file.
-pub fn read(profile: &str) -> Result<Option<String>, AppError> {
+pub fn read(profile: &str) -> Result<Option<String>> {
     if let Some(command) = std::env::var("CANVAS_TOKEN_COMMAND").ok().filter(|value| !value.trim().is_empty()) {
         return run_token_command(&command, profile).map(Some);
     }
@@ -39,14 +37,14 @@ pub fn read(profile: &str) -> Result<Option<String>, AppError> {
     Ok(read_file(&path)?.tokens.remove(profile).filter(|token| !token.trim().is_empty()))
 }
 
-pub fn write(profile: &str, token: &str) -> Result<(), AppError> {
-    let path = path().ok_or_else(|| AppError::Config("This computer does not provide a config folder.".to_string()))?;
+pub fn write(profile: &str, token: &str) -> Result<()> {
+    let path = path().ok_or_else(|| Error::internal("This computer does not provide a config folder."))?;
     let mut file = read_or_set_aside(&path)?;
     file.tokens.insert(profile.to_string(), token.to_string());
     write_file(&path, &file)
 }
 
-pub fn remove(profile: &str) -> Result<(), AppError> {
+pub fn remove(profile: &str) -> Result<()> {
     let Some(path) = path() else {
         return Ok(());
     };
@@ -69,9 +67,9 @@ pub fn source(profile: &str) -> &'static str {
 }
 
 /// For writes: a damaged file must not block setup or logout. Keep it as `.bak` and start fresh.
-fn read_or_set_aside(path: &Path) -> Result<CredentialFile, AppError> {
+fn read_or_set_aside(path: &Path) -> Result<CredentialFile> {
     match read_file(path) {
-        Err(AppError::Setup(_)) => {
+        Err(error) if error.code == Code::Usage => {
             let _ = fs::rename(path, path.with_extension("json.bak"));
             Ok(CredentialFile::default())
         }
@@ -79,39 +77,20 @@ fn read_or_set_aside(path: &Path) -> Result<CredentialFile, AppError> {
     }
 }
 
-fn read_file(path: &Path) -> Result<CredentialFile, AppError> {
+fn read_file(path: &Path) -> Result<CredentialFile> {
     match fs::read_to_string(path) {
         Ok(text) => {
             // Re-tighten permissions if something loosened them; the token must stay owner-only.
             restrict(path, 0o600);
-            serde_json::from_str(&text).map_err(|_| AppError::Setup(format!("{} is not valid JSON. Remove it and run canvas auth setup.", path.display())))
+            serde_json::from_str(&text).map_err(|_| Error::new(Code::Usage, format!("{} is not valid JSON.", path.display())).fix("Remove it and ask the user to run `canvas auth setup`."))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CredentialFile::default()),
-        Err(error) => Err(AppError::Io(error)),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn write_file(path: &Path, file: &CredentialFile) -> Result<(), AppError> {
-    let parent = path.parent().ok_or_else(|| AppError::Config("The credentials path has no folder.".to_string()))?;
-    fs::create_dir_all(parent)?;
-    restrict(parent, 0o700);
-    let temporary = path.with_extension(format!("json.tmp-{}", Uuid::new_v4()));
-    // Created owner-only from the first byte, so the token is never briefly world-readable.
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = options.open(&temporary).and_then(|mut handle| {
-        handle.write_all(&serde_json::to_vec_pretty(file).unwrap_or_default())?;
-        handle.sync_all()
-    });
-    if let Err(error) = result.and_then(|()| crate::atomic::replace(&temporary, path)) {
-        let _ = fs::remove_file(&temporary);
-        return Err(AppError::Io(error));
-    }
+fn write_file(path: &Path, file: &CredentialFile) -> Result<()> {
+    crate::config::write_owner_only(path, &serde_json::to_vec_pretty(file)?)?;
     restrict(path, 0o600);
     Ok(())
 }
@@ -119,11 +98,11 @@ fn write_file(path: &Path, file: &CredentialFile) -> Result<(), AppError> {
 /// How long a password manager may take to print the token before it is treated as stuck.
 const TOKEN_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn run_token_command(command: &str, profile: &str) -> Result<String, AppError> {
+fn run_token_command(command: &str, profile: &str) -> Result<String> {
     run_token_command_with_timeout(command, profile, TOKEN_COMMAND_TIMEOUT)
 }
 
-fn run_token_command_with_timeout(command: &str, profile: &str, timeout: std::time::Duration) -> Result<String, AppError> {
+fn run_token_command_with_timeout(command: &str, profile: &str, timeout: std::time::Duration) -> Result<String> {
     use std::io::Read;
     use std::process::Stdio;
     #[cfg(windows)]
@@ -140,9 +119,9 @@ fn run_token_command_with_timeout(command: &str, profile: &str, timeout: std::ti
         process.args(["-c", command]);
         process
     };
-    // No stdin: a command that prompts fails fast instead of waiting on the MCP stdio stream.
-    let mut child = process.env("CANVAS_PROFILE_NAME", profile).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|error| AppError::Setup(format!("CANVAS_TOKEN_COMMAND could not start: {error}")))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| AppError::Setup("CANVAS_TOKEN_COMMAND output was unavailable.".to_string()))?;
+    // No stdin: a command that prompts fails fast instead of hanging an agent's shell call.
+    let mut child = process.env("CANVAS_PROFILE_NAME", profile).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|error| Error::new(Code::AuthRequired, format!("CANVAS_TOKEN_COMMAND could not start: {error}")))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| Error::new(Code::AuthRequired, "CANVAS_TOKEN_COMMAND output was unavailable."))?;
     let reader = std::thread::spawn(move || {
         let mut output = Vec::new();
         let _ = stdout.read_to_end(&mut output);
@@ -155,20 +134,20 @@ fn run_token_command_with_timeout(command: &str, profile: &str, timeout: std::ti
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(AppError::Setup(format!("CANVAS_TOKEN_COMMAND did not finish within {} seconds. Unlock your password manager or check the command.", timeout.as_secs())));
+                return Err(Error::new(Code::AuthRequired, format!("CANVAS_TOKEN_COMMAND did not finish within {} seconds. Unlock your password manager or check the command.", timeout.as_secs())));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            Err(error) => return Err(AppError::Setup(format!("CANVAS_TOKEN_COMMAND could not be waited on: {error}"))),
+            Err(error) => return Err(Error::new(Code::AuthRequired, format!("CANVAS_TOKEN_COMMAND could not be waited on: {error}"))),
         }
     };
     let output = reader.join().unwrap_or_default();
     if !status.success() {
         // stderr is not captured: a secret manager may print sensitive context there.
-        return Err(AppError::Setup(format!("CANVAS_TOKEN_COMMAND failed with {status}.")));
+        return Err(Error::new(Code::AuthRequired, format!("CANVAS_TOKEN_COMMAND failed with {status}.")));
     }
-    let text = String::from_utf8(output).map_err(|_| AppError::Setup("CANVAS_TOKEN_COMMAND printed something that is not text.".to_string()))?;
+    let text = String::from_utf8(output).map_err(|_| Error::new(Code::AuthRequired, "CANVAS_TOKEN_COMMAND printed something that is not text."))?;
     // Password managers may print more than the secret; the token is the first non-empty line.
-    text.lines().map(str::trim).find(|line| !line.is_empty()).map(ToOwned::to_owned).ok_or_else(|| AppError::Setup("CANVAS_TOKEN_COMMAND printed nothing.".to_string()))
+    text.lines().map(str::trim).find(|line| !line.is_empty()).map(ToOwned::to_owned).ok_or_else(|| Error::new(Code::AuthRequired, "CANVAS_TOKEN_COMMAND printed nothing."))
 }
 
 #[allow(unused_variables)]
@@ -183,7 +162,7 @@ fn restrict(path: &Path, mode: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::util::TempDir;
 
     #[test]
     fn tokens_round_trip_owner_only_and_never_leave_temporary_files() {
