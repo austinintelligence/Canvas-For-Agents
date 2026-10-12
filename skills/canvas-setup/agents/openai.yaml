@@ -1,4 +1,0 @@
-interface:
-  display_name: "Set Up Canvas"
-  short_description: "Connect and verify Canvas for Agents"
-  default_prompt: "Use $canvas-setup to connect Canvas for Agents with me securely."

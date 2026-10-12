@@ -1,29 +1,28 @@
 {
   "name": "canvas-lms",
-  "version": "1.1.0",
-  "description": "Canvas LMS for agents: trustworthy status, assignment task packets, course resources, and approval-gated, verified changes.",
+  "version": "2.0.0",
+  "description": "A student's Canvas LMS through the fast `canvas` CLI: what's due, grades, changes, assignment details, and previewed, user-approved submissions.",
   "author": {
     "name": "Canvas for Agents contributors"
   },
+  "homepage": "https://github.com/austinintelligence/Canvas-For-Agents",
+  "repository": "https://github.com/austinintelligence/Canvas-For-Agents",
+  "license": "MIT",
+  "keywords": ["canvas", "lms", "education", "students", "cli"],
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Canvas for Agents",
-    "shortDescription": "Trustworthy Canvas context and safe actions.",
-    "longDescription": "Read current Canvas status, changes, assignment context, grades, feedback, and resources through a compact evidence-aware interface. Canvas changes use a separate typed preview and token-only commit, with fresh approval and readback verification.",
-    "logo": "./assets/canvas-logo.svg",
+    "shortDescription": "What's due, grades, and safe Canvas actions.",
+    "longDescription": "Answers school questions from a student's own Canvas in one fast command: due and missing work, grades, what changed, assignment instructions with rubric and feedback, and course files. Canvas changes use a previewed plan the student approves, then a verified commit. Requires the canvas command (see the project README) and, inside the Codex sandbox, the rules from `canvas integrate codex`.",
     "developerName": "Canvas for Agents contributors",
     "category": "Education",
-    "capabilities": [
-      "Interactive",
-      "Read",
-      "Write"
-    ],
+    "capabilities": ["Interactive", "Read", "Write"],
+    "logo": "./assets/canvas-logo.svg",
+    "composerIcon": "./assets/canvas-logo.svg",
     "defaultPrompt": [
-      "Set up Canvas for Agents with me.",
-      "What is due today?",
-      "What is new across my classes?",
-      "Review this week for missing, overdue, and graded work."
+      "What is due this week, and is anything missing?",
+      "What changed in my classes since yesterday?",
+      "Help me start my next assignment."
     ]
   }
 }

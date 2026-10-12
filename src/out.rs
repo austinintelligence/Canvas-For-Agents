@@ -169,11 +169,11 @@ fn text(view: &View, options: &Options) -> String {
                 for row in &cells {
                     let mut line = String::new();
                     for (i, value) in row.iter().enumerate() {
-                        let value = clip(value, 48);
+                        // The last column (often a path, URL, or sentence) is never clipped.
                         if i + 1 == row.len() {
-                            line.push_str(&value);
+                            line.push_str(value);
                         } else {
-                            line.push_str(&format!("{value:<width$}  ", width = widths[i]));
+                            line.push_str(&format!("{:<width$}  ", clip(value, 48), width = widths[i]));
                         }
                     }
                     out.push_str(line.trim_end());

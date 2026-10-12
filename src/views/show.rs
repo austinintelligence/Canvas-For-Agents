@@ -294,3 +294,52 @@ impl Item {
         }
     }
 }
+
+/// `canvas get f9 f10 --to ./bio`: download files, never printing signed links.
+pub fn get(ctx: &mut Ctx, refs: &[String], to: &std::path::Path, overwrite: bool) -> Result<View> {
+    let ids: Vec<String> = refs
+        .iter()
+        .map(|raw| match Ref::parse(raw).or_else(|| Ref::from_url(raw)) {
+            Some(Ref::File(id)) => Ok(id),
+            _ => Err(Error::usage(format!("\"{raw}\" is not a file ref (f123) or Canvas file link."))),
+        })
+        .collect::<Result<_>>()?;
+    if ids.len() > 20 {
+        return Err(Error::usage("Download at most 20 files per call."));
+    }
+    std::fs::create_dir_all(to)?;
+    let client = ctx.client()?;
+    let mut rows = Vec::new();
+    for id in ids {
+        let meta: Value = client.get(&format!("/api/v1/files/{id}"), &[])?;
+        if meta.get("locked_for_user").and_then(Value::as_bool) == Some(true) {
+            rows.push(Row::new().add("ref", format!("f{id}")).add("status", "locked in Canvas").add("path", Cell::None));
+            continue;
+        }
+        let name = safe_filename(meta.get("display_name").or_else(|| meta.get("filename")).and_then(Value::as_str).unwrap_or("download"));
+        let dest = unique_path(&to.join(&name), overwrite);
+        let source = meta.get("url").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok()).unwrap_or(client.url(&format!("/api/v1/files/{id}/download"), &[])?);
+        let bytes = client.download(&source, &dest)?;
+        rows.push(Row::new().add("ref", format!("f{id}")).add("status", format!("{} KB", bytes.div_ceil(1024))).add("path", dest.display().to_string()));
+    }
+    let mut view = View::new("get");
+    view.when = super::header_when(&ctx.tz());
+    view.table("files", "DOWNLOADED", rows, 0);
+    view.next.push("Read the files with your own file tools.".into());
+    Ok(view)
+}
+
+fn safe_filename(raw: &str) -> String {
+    let cleaned: String = raw.chars().map(|c| if c.is_alphanumeric() || " ._-()".contains(c) { c } else { '_' }).collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').to_string();
+    if cleaned.is_empty() { "download".into() } else { cleaned.chars().take(120).collect() }
+}
+
+fn unique_path(path: &std::path::Path, overwrite: bool) -> std::path::PathBuf {
+    if overwrite || !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+    let ext = path.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    (2..1000).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or_else(|| path.to_path_buf())
+}

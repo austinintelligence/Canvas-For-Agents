@@ -1,7 +1,7 @@
 {
   "name": "canvas-lms",
-  "version": "1.1.0",
-  "description": "Read a student's own Canvas LMS account (what's due, what changed, grades, assignment task packets, course resources) and make approval-gated, verified changes, through three MCP tools and two skills.",
+  "version": "2.0.0",
+  "description": "A student's Canvas LMS through the fast `canvas` CLI: what's due, missing work, grades, changes, assignment details, files, and previewed, user-approved submissions. Includes the canvas-lms skill, a /canvas-lms:brief command, and hooks that ask before any Canvas write.",
   "author": {
     "name": "Canvas for Agents contributors",
     "url": "https://github.com/austinintelligence/Canvas-For-Agents"
@@ -9,12 +9,5 @@
   "homepage": "https://github.com/austinintelligence/Canvas-For-Agents",
   "repository": "https://github.com/austinintelligence/Canvas-For-Agents",
   "license": "MIT",
-  "keywords": [
-    "canvas",
-    "lms",
-    "instructure",
-    "education",
-    "students",
-    "mcp"
-  ]
+  "keywords": ["canvas", "lms", "instructure", "education", "students", "cli"]
 }

@@ -158,7 +158,12 @@ pub fn guide(topic: Option<&str>) -> Result<String> {
         "output" => GUIDE_OUTPUT.into(),
         "errors" => GUIDE_ERRORS.into(),
         "writes" => GUIDE_WRITES.into(),
-        "recipes" => GUIDE_RECIPES.into(),
+        "recipes" => format!(
+            "RECIPES\n\nClaude Code: install the plugin (adds /canvas-lms:brief and asks before writes):\n  /plugin marketplace add austinintelligence/Canvas-For-Agents\n  /plugin install canvas-lms@canvas-for-agents\nSkip prompts for reads in ~/.claude/settings.json:\n{}\n\nCodex: `canvas integrate codex` installs the skill and these rules (~/.codex/rules/canvas.rules):\n{}\nOpenClaw: `canvas integrate openclaw`, then:\n{}\n\nWarm the cache from a hook or cron: `canvas sync --if-stale 15m --quiet`\n",
+            crate::integrate::CLAUDE_PERMISSIONS,
+            crate::integrate::CODEX_RULES,
+            crate::integrate::OPENCLAW_APPROVALS
+        ),
         other => return Err(Error::usage(format!("No guide topic \"{other}\". Topics: overview, refs, output, errors, writes, recipes."))),
     };
     Ok(text)
@@ -172,8 +177,6 @@ const GUIDE_OUTPUT: &str = "OUTPUT\n  Text (default): line 1 is `canvas <cmd> ·
 const GUIDE_ERRORS: &str = "ERRORS: `ERROR <code> · message` then `FIX <what to do>`; JSON has error.{code,retryable,fix}.\n  exit 0 ok (may be PARTIAL or STALE)   2 usage   3 auth_required/auth_invalid: ask the user to run\n  `canvas auth setup` in their own terminal   4 not_found/ambiguous (candidates listed)\n  5 unavailable: retry later   6 rate_limited: wait, retry   7 permission_denied/network_blocked/\n  writes_disabled: relay the FIX   8 plan_invalid: prepare again   9 state_uncertain: NEVER retry;\n  run `canvas show <ref>` and tell the user   1 internal\n";
 
 const GUIDE_WRITES: &str = "WRITES (submit, comment, reply, message, mark done)\n  Writes are OFF until the user runs `canvas config writes on` in their own terminal.\n  1. `canvas prepare <op> ...` prints a preview and the exact commit line. Nothing changes in Canvas.\n  2. Show the preview to the user and get explicit approval of that exact preview.\n  3. Run the printed `canvas commit <token> '<summary>'` once. It rechecks Canvas, writes, reads back.\n  If it prints UNCERTAIN (exit 9) do NOT retry: run `canvas show <ref>` and tell the user.\n  Plans expire after 15 minutes and are single use. Nothing is ever deleted.\n";
-
-const GUIDE_RECIPES: &str = "RECIPES\n  Claude Code: allow reads, ask for writes (settings.json):\n    \"permissions\": {\"allow\": [\"Bash(canvas brief *)\", \"Bash(canvas due *)\", \"Bash(canvas grades *)\",\n      \"Bash(canvas changes *)\", \"Bash(canvas show *)\", \"Bash(canvas find *)\", \"Bash(canvas course *)\"],\n      \"ask\": [\"Bash(canvas commit *)\", \"Bash(canvas auth *)\", \"Bash(canvas config *)\"]}\n  Codex: ~/.codex/rules/canvas.rules (reads run outside the sandbox with network; writes prompt):\n    prefix_rule(pattern=[\"canvas\", [\"brief\",\"due\",\"grades\",\"changes\",\"show\",\"find\",\"course\",\"sync\",\"guide\",\"doctor\",\"prepare\"]], decision=\"allow\")\n    prefix_rule(pattern=[\"canvas\", [\"commit\",\"auth\",\"config\"]], decision=\"prompt\")\n  OpenClaw morning brief with no model call (prints NO_REPLY when nothing changed):\n    openclaw automations create \"0 7 * * 1-5\" --name \"Canvas brief\" \\\n      --command-argv '[\"canvas\",\"brief\",\"--consumer\",\"morning\",\"--quiet-unless-new\",\"NO_REPLY\"]' --announce --channel telegram --to <chat>\n  Warm the cache from a hook or cron: `canvas sync --if-stale 15m --quiet`\n";
 
 #[cfg(test)]
 mod tests {

@@ -8,6 +8,7 @@ pub mod config;
 pub mod credentials;
 pub mod err;
 pub mod html;
+pub mod integrate;
 pub mod model;
 pub mod out;
 pub mod plan;
@@ -89,6 +90,7 @@ fn dispatch(cli: Cli, options: &Options) -> Result<String> {
     let ctx = || -> Result<Ctx> { Ok(Ctx::new(config::load_active(profile)?, fresh)) };
     match cli.command {
         Command::Auth { command } => auth::run(command),
+        Command::Integrate { host, dry_run, remove } => integrate::integrate(&host, dry_run, remove),
         Command::Guide { topic } => admin::guide(topic.as_deref()),
         Command::Doctor => {
             let active = config::load_active(profile).ok();
@@ -101,6 +103,7 @@ fn dispatch(cli: Cli, options: &Options) -> Result<String> {
         Command::Changes { consumer, peek, course } => views::academic::changes(&mut ctx()?, &consumer, peek, course).map(render),
         Command::Show { refs, full } => views::show::show(&mut ctx()?, &refs, full).map(render),
         Command::Find { query, kind, course, limit } => views::find::find(&mut ctx()?, views::find::FindArgs { query: query.join(" "), kinds: kind, course, limit }).map(render),
+        Command::Get { refs, to, overwrite } => views::show::get(&mut ctx()?, &refs, &to, overwrite).map(render),
         Command::Course { course, modules, syllabus } => views::course::course(&mut ctx()?, &course, modules, syllabus).map(render),
         Command::Sync { if_stale, quiet } => {
             let view = admin::sync(&mut ctx()?, if_stale)?;

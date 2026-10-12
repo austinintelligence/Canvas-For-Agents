@@ -127,6 +127,17 @@ pub enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Download Canvas files (f-refs or file links) into a folder, then read them with your own tools
+    Get {
+        #[arg(required = true)]
+        refs: Vec<String>,
+        /// Destination folder (created if missing)
+        #[arg(long, default_value = ".")]
+        to: std::path::PathBuf,
+        /// Replace existing files instead of adding a numbered copy
+        #[arg(long)]
+        overwrite: bool,
+    },
     /// One course: teachers, grade, what is left; --syllabus and --modules on request
     Course {
         course: String,
@@ -175,6 +186,16 @@ pub enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+    /// Install the canvas-lms skill for claude, codex, openclaw, or all (and Codex rules)
+    Integrate {
+        host: String,
+        /// Show what would be written without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove what integrate installed
+        #[arg(long)]
+        remove: bool,
     },
     /// Agent-oriented documentation: overview, refs, output, errors, writes, recipes
     Guide { topic: Option<String> },

@@ -120,6 +120,50 @@ impl Client {
         url.scheme() == self.base.scheme() && url.host_str() == self.base.host_str() && url.port_or_known_default() == self.base.port_or_known_default()
     }
 
+    /// Download a Canvas file to `dest`. The token goes only to the Canvas origin; storage
+    /// redirects are followed without it, to public https hosts only.
+    pub fn download(&self, start: &url::Url, dest: &std::path::Path) -> Result<u64> {
+        let loopback_canvas = crate::config::is_loopback(self.base.host_str().unwrap_or(""));
+        let mut url = start.clone();
+        for _ in 0..6 {
+            let same = self.same_origin(&url);
+            if !same {
+                check_transfer_url(&url, loopback_canvas)?;
+            }
+            let mut request = self.agent.get(url.as_str());
+            if same {
+                request = request.header("Authorization", &format!("Bearer {}", self.token));
+            }
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            let mut response = request.call().map_err(transport_error)?;
+            let status = response.status().as_u16();
+            if (300..400).contains(&status) {
+                let location = response.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| Error::new(Code::Unavailable, "Canvas sent a file redirect without a destination."))?;
+                url = url.join(location).map_err(|_| Error::new(Code::Unavailable, "Canvas sent an invalid file redirect."))?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                let body = response.body_mut().with_config().limit(64 * 1024).read_to_vec().unwrap_or_default();
+                return Err(status_error(status, &body, ""));
+            }
+            let partial = dest.with_extension(format!("partial-{}", crate::util::random_hex(4)));
+            let mut file = std::fs::File::create(&partial)?;
+            let copied = std::io::copy(&mut response.body_mut().with_config().limit(1024 * 1024 * 1024).reader(), &mut file);
+            drop(file);
+            match copied {
+                Ok(bytes) => {
+                    crate::atomic::replace(&partial, dest)?;
+                    return Ok(bytes);
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(Error::new(Code::Unavailable, format!("The download was interrupted ({error}).")));
+                }
+            }
+        }
+        Err(Error::new(Code::Unavailable, "Canvas redirected the download too many times."))
+    }
+
     /// Send file bytes to the storage URL Canvas handed out (no Canvas token; public hosts only
     /// unless Canvas itself is on loopback, as in tests).
     pub fn upload(&self, url: &url::Url, content_type: &str, body: Vec<u8>) -> Result<(u16, Option<String>, Vec<u8>)> {

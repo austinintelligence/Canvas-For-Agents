@@ -136,3 +136,16 @@ fn find_and_grades_and_course_resolution() {
     let ambiguous = canvas(&home, &mock.base, &["grades", "o"]);
     assert_eq!(ambiguous.code, 4, "{}", ambiguous.stdout);
 }
+
+#[test]
+fn get_downloads_files_without_printing_signed_links() {
+    let mock = Canvas::start(Fixture::default());
+    let home = temp();
+    let dest = home.join("bio");
+    let run = canvas(&home, &mock.base, &["get", "f901", "--to", dest.to_str().unwrap()]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert_eq!(std::fs::read_to_string(dest.join("Lab4 template.docx")).unwrap(), "DOCX-BYTES!");
+    assert!(!run.stdout.contains("verifier"), "{}", run.stdout);
+    let again = canvas(&home, &mock.base, &["get", "f901", "--to", dest.to_str().unwrap()]);
+    assert!(again.stdout.contains("Lab4 template (2).docx"), "never overwrites by default: {}", again.stdout);
+}

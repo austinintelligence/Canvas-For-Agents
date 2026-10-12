@@ -175,6 +175,9 @@ fn route(f: &mut Fixture, method: &str, target: &str, headers: &str, body: &str)
             f.posts.push(format!("upload {} bytes", body.len()));
             (201, "{}".into(), format!("Location: {}/api/v1/files/555/create_success\r\n", f.base))
         }
+        ("GET", "/api/v1/files/901") => ok(json!({"id":"901","display_name":"Lab4 template.docx","size":11,"url": format!("{}/files/901/download?verifier=secret", f.base)})),
+        ("GET", "/files/901/download") => (302, String::new(), format!("Location: {}/storage/lab4\r\n", f.base)),
+        ("GET", "/storage/lab4") => (200, "DOCX-BYTES!".into(), String::new()),
         ("GET", "/api/v1/files/555/create_success") => ok(json!({"id":"555"})),
         ("POST", "/api/v1/courses/1/discussion_topics/301/entries") => {
             f.posts.push(body.to_string());
