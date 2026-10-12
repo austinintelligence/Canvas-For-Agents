@@ -93,8 +93,43 @@ impl Client {
         decode(&response.body)
     }
 
-    fn same_origin(&self, url: &url::Url) -> bool {
+    /// A Canvas write. Never retried: a failure after sending may still have been applied, and
+    /// the caller decides between "rejected" and "uncertain" from the error code.
+    pub fn write(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        let url = self.url(path, &[])?;
+        if !self.same_origin(&url) {
+            return Err(Error::internal("refusing to send the Canvas token to another origin"));
+        }
+        if crate::config::non_empty_env("CODEX_SANDBOX_NETWORK_DISABLED").is_some() {
+            return Err(network_blocked());
+        }
+        let response = self.once(method, &url, Some(&serde_json::to_vec(body)?), None)?;
+        if response.body.is_empty() {
+            return Ok(Value::Null);
+        }
+        decode(&response.body)
+    }
+
+    /// Follow a Canvas API URL returned by Canvas itself (e.g. an upload confirmation), same origin only.
+    pub fn get_url(&self, url: &url::Url) -> Result<Value> {
+        let response = self.request("GET", url.clone(), None, None)?;
+        decode(&response.body)
+    }
+
+    pub fn same_origin(&self, url: &url::Url) -> bool {
         url.scheme() == self.base.scheme() && url.host_str() == self.base.host_str() && url.port_or_known_default() == self.base.port_or_known_default()
+    }
+
+    /// Send file bytes to the storage URL Canvas handed out (no Canvas token; public hosts only
+    /// unless Canvas itself is on loopback, as in tests).
+    pub fn upload(&self, url: &url::Url, content_type: &str, body: Vec<u8>) -> Result<(u16, Option<String>, Vec<u8>)> {
+        let loopback_canvas = crate::config::is_loopback(self.base.host_str().unwrap_or(""));
+        check_transfer_url(url, loopback_canvas)?;
+        let mut response = self.agent.post(url.as_str()).header("Content-Type", content_type).send(&body[..]).map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let location = response.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = response.body_mut().with_config().limit(MAX_BODY).read_to_vec().unwrap_or_default();
+        Ok((status, location, bytes))
     }
 
     fn request(&self, method: &str, url: url::Url, body: Option<Vec<u8>>, etag: Option<&str>) -> Result<Response> {
@@ -120,18 +155,17 @@ impl Client {
         let started = Instant::now();
         self.requests.fetch_add(1, Ordering::Relaxed);
         let auth = format!("Bearer {}", self.token);
-        let result = if method == "POST" {
-            let mut request = self.agent.post(url.as_str()).header("Authorization", &auth).header("Accept", "application/json").header("Content-Type", "application/json");
-            if let Some(etag) = etag {
-                request = request.header("If-None-Match", etag);
+        let accept = "application/json+canvas-string-ids, application/json";
+        let result = match (method, body) {
+            ("GET", _) => {
+                let mut request = self.agent.get(url.as_str()).header("Authorization", &auth).header("Accept", accept);
+                if let Some(etag) = etag {
+                    request = request.header("If-None-Match", etag);
+                }
+                request.call()
             }
-            request.send(body.unwrap_or_default())
-        } else {
-            let mut request = self.agent.get(url.as_str()).header("Authorization", &auth).header("Accept", "application/json+canvas-string-ids, application/json");
-            if let Some(etag) = etag {
-                request = request.header("If-None-Match", etag);
-            }
-            request.call()
+            ("PUT", body) => self.agent.put(url.as_str()).header("Authorization", &auth).header("Accept", accept).header("Content-Type", "application/json").send(body.unwrap_or_default()),
+            (_, body) => self.agent.post(url.as_str()).header("Authorization", &auth).header("Accept", accept).header("Content-Type", "application/json").send(body.unwrap_or_default()),
         };
         let mut response = result.map_err(transport_error)?;
         let status = response.status().as_u16();
@@ -190,6 +224,46 @@ pub fn parallel<'a, R: Send>(limit: usize, jobs: Vec<Job<'a, R>>) -> Vec<R> {
     results.into_iter().map(|(_, result)| result).collect()
 }
 
+/// Storage hosts must be https and resolve only to public addresses (no SSRF into private networks).
+fn check_transfer_url(url: &url::Url, allow_loopback: bool) -> Result<()> {
+    let unsafe_url = || Error::new(Code::PermissionDenied, "Canvas returned an unsafe upload address; nothing was sent.");
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(unsafe_url());
+    }
+    let host = url.host_str().ok_or_else(unsafe_url)?;
+    if allow_loopback && crate::config::is_loopback(host) {
+        return Ok(());
+    }
+    if url.scheme() != "https" {
+        return Err(unsafe_url());
+    }
+    use std::net::ToSocketAddrs;
+    let addresses: Vec<std::net::SocketAddr> = (host, url.port_or_known_default().unwrap_or(443)).to_socket_addrs().map_err(|_| unsafe_url())?.collect();
+    if addresses.is_empty() || !addresses.iter().all(|a| is_public_ip(a.ip())) {
+        return Err(unsafe_url());
+    }
+    Ok(())
+}
+
+/// Globally routable unicast only.
+pub fn is_public_ip(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public_ipv4(v4),
+            None => {
+                let s = v6.segments();
+                (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] < 0x0200) && !(s[0] == 0x2001 && s[1] == 0x0db8) && s[0] != 0x2002 && !(s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+            }
+        },
+    }
+}
+
+fn is_public_ipv4(address: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(address.is_private() || address.is_loopback() || address.is_link_local() || address.is_broadcast() || address.is_multicast() || address.is_unspecified() || a == 0 || (a == 100 && (64..=127).contains(&b)) || (a == 192 && b == 0 && (c == 0 || c == 2)) || (a == 198 && (b == 18 || b == 19)) || (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113) || a >= 240)
+}
+
 fn next_link(header: &str) -> Option<String> {
     header.split(',').find_map(|part| {
         let (url, params) = part.split_once(';')?;
@@ -222,6 +296,7 @@ fn status_error(status: u16, body: &[u8], www_authenticate: &str) -> Error {
         403 | 429 if status == 429 || text.contains("rate limit exceeded") => Error::new(Code::RateLimited, "Canvas is rate-limiting requests.").fix("Wait a minute and retry."),
         401 | 403 => Error::new(Code::PermissionDenied, format!("Canvas does not allow this account to see that ({detail}).")),
         404 => Error::not_found(format!("Canvas could not find that ({detail}).")),
+        400 | 409 | 422 => Error::new(Code::Usage, format!("Canvas refused the request ({detail}).")),
         500..=599 => Error::new(Code::Unavailable, format!("Canvas had a server problem ({detail}).")).fix("Retry in a moment."),
         _ => Error::new(Code::Unavailable, format!("Canvas answered {status} ({detail}).")),
     }
@@ -239,6 +314,8 @@ mod tests {
         assert_eq!(status_error(401, br#"{"status":"unauthenticated","errors":[{"message":"Invalid access token."}]}"#, "").code, Code::AuthInvalid);
         assert_eq!(status_error(401, br#"{"status":"unauthorized","errors":[{"message":"user not authorized to perform that action"}]}"#, "").code, Code::PermissionDenied);
         assert_eq!(status_error(404, b"{}", "").code, Code::NotFound);
+        assert!(!is_public_ip("10.0.0.1".parse().unwrap()) && !is_public_ip("169.254.169.254".parse().unwrap()) && !is_public_ip("::1".parse().unwrap()));
+        assert!(is_public_ip("52.1.2.3".parse().unwrap()));
     }
 
     #[test]

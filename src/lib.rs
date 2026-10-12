@@ -10,6 +10,7 @@ pub mod err;
 pub mod html;
 pub mod model;
 pub mod out;
+pub mod plan;
 pub mod redact;
 pub mod state;
 pub mod store;
@@ -106,5 +107,23 @@ fn dispatch(cli: Cli, options: &Options) -> Result<String> {
             Ok(if quiet { String::new() } else { render(view) })
         }
         Command::Api { path, params, query } => admin::api(&mut ctx()?, &path, &params, query),
+        Command::Prepare { op } => plan::prepare(&mut ctx()?, prepare_request(op)).map(render),
+        Command::Commit { token, summary } => plan::commit(&mut ctx()?, &token, &summary).map(render),
+        Command::History { limit } => plan::history(&ctx()?, limit).map(render),
+    }
+}
+
+fn prepare_request(op: cli::PrepareOp) -> plan::Request {
+    use canvas::write::Op;
+    use cli::PrepareOp as P;
+    let empty = plan::Request { op: Op::Done, target: None, text: None, text_file: None, url: None, file: None, to: Vec::new(), subject: None, date: None, title: None, course: None };
+    match op {
+        P::Submit { target, text, url, file } => plan::Request { op: Op::Submit, target: Some(target), text: text.text, text_file: text.text_file, url, file, ..empty },
+        P::Comment { target, text } => plan::Request { op: Op::Comment, target: Some(target), text: text.text, text_file: text.text_file, ..empty },
+        P::Reply { target, text } => plan::Request { op: Op::Reply, target: Some(target), text: text.text, text_file: text.text_file, ..empty },
+        P::Message { to, subject, text, course } => plan::Request { op: Op::Message, to, subject: Some(subject), text: text.text, text_file: text.text_file, course, ..empty },
+        P::Done { target } => plan::Request { op: Op::Done, target: Some(target), ..empty },
+        P::Undone { target } => plan::Request { op: Op::Undone, target: Some(target), ..empty },
+        P::Note { date, title, text, course } => plan::Request { op: Op::Note, date: Some(date), title: Some(title), text: text.text, text_file: text.text_file, course, ..empty },
     }
 }

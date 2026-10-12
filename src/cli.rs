@@ -154,6 +154,18 @@ pub enum Command {
         #[arg(long)]
         query: Option<String>,
     },
+    /// Preview a Canvas change (submit, comment, reply, message, done, undone, note). Changes nothing.
+    Prepare {
+        #[command(subcommand)]
+        op: PrepareOp,
+    },
+    /// Apply a prepared change after the user approved its preview: `canvas commit <token> '<summary>'`
+    Commit { token: String, summary: String },
+    /// Canvas changes this tool has made (audit log)
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Sign in and manage profiles (run by the user in their own terminal)
     Auth {
         #[command(subcommand)]
@@ -168,6 +180,68 @@ pub enum Command {
     Guide { topic: Option<String> },
     /// Diagnose setup: credentials, network, sandbox, cache folders
     Doctor,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct TextArgs {
+    /// The text to send
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Read the text from a file (`-` for stdin)
+    #[arg(long)]
+    pub text_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PrepareOp {
+    /// Submit to an assignment: exactly one of --text/--text-file, --url, --file
+    Submit {
+        target: String,
+        #[command(flatten)]
+        text: TextArgs,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+    },
+    /// Comment on your submission for an assignment
+    Comment {
+        target: String,
+        #[command(flatten)]
+        text: TextArgs,
+    },
+    /// Reply to a discussion (d-ref or a graded discussion's a-ref)
+    Reply {
+        target: String,
+        #[command(flatten)]
+        text: TextArgs,
+    },
+    /// Send an inbox message: --to teachers:<course> or a user id (repeatable)
+    Message {
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        #[arg(long)]
+        subject: String,
+        #[command(flatten)]
+        text: TextArgs,
+        #[arg(long)]
+        course: Option<String>,
+    },
+    /// Mark an assignment done in your planner (only you see this)
+    Done { target: String },
+    /// Mark an assignment not done in your planner
+    Undone { target: String },
+    /// Add a personal planner note
+    Note {
+        #[arg(long)]
+        date: String,
+        #[arg(long)]
+        title: String,
+        #[command(flatten)]
+        text: TextArgs,
+        #[arg(long)]
+        course: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

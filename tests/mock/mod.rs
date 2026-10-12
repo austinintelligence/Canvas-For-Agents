@@ -1,4 +1,6 @@
 //! A tiny mock Canvas: enough REST and GraphQL to drive the CLI end to end.
+// Each test binary uses a different subset of the helpers.
+#![allow(dead_code)]
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -7,6 +9,10 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
 pub struct Fixture {
+    pub base: String,
+    pub attempts: u32,
+    pub fail_writes: Option<u16>,
+    pub posts: Vec<String>,
     pub lab_score: Option<f64>,
     pub announcement_2: bool,
     pub graphql_broken: bool,
@@ -22,7 +28,7 @@ impl Canvas {
     pub fn start(fixture: Fixture) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let state = Arc::new(Mutex::new((fixture, Vec::new())));
+        let state = Arc::new(Mutex::new((Fixture { base: base.clone(), ..fixture }, Vec::new())));
         let shared = state.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -38,6 +44,9 @@ impl Canvas {
     pub fn paths(&self) -> Vec<String> {
         self.state.lock().unwrap().1.clone()
     }
+    pub fn fixture(&self) -> Fixture {
+        self.state.lock().unwrap().0.clone()
+    }
     pub fn update(&self, change: impl FnOnce(&mut Fixture)) {
         change(&mut self.state.lock().unwrap().0);
     }
@@ -46,12 +55,11 @@ impl Canvas {
 fn serve(mut stream: TcpStream, state: &Mutex<(Fixture, Vec<String>)>) {
     loop {
         let Some((method, target, headers, body)) = read(&mut stream) else { return };
-        let fixture = {
+        let (status, payload, extra) = {
             let mut guard = state.lock().unwrap();
             guard.1.push(format!("{method} {target}"));
-            guard.0.clone()
+            route(&mut guard.0, &method, &target, &headers, &body)
         };
-        let (status, payload, extra) = route(&fixture, &method, &target, &headers, &body);
         let response = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{payload}", payload.len());
         if stream.write_all(response.as_bytes()).is_err() {
             return;
@@ -86,8 +94,11 @@ fn read(stream: &mut TcpStream) -> Option<(String, String, String, String)> {
     Some((method, target, head.to_ascii_lowercase(), String::from_utf8_lossy(&bytes[end..]).to_string()))
 }
 
+/// Times relative to one fixed "now" per test process, so repeated reads are stable like Canvas.
 fn at(hours: i64) -> String {
-    Timestamp::now().checked_add(SignedDuration::from_hours(hours)).unwrap().to_string()
+    static NOW: std::sync::OnceLock<Timestamp> = std::sync::OnceLock::new();
+    let now = NOW.get_or_init(|| Timestamp::from_second(Timestamp::now().as_second()).unwrap());
+    now.checked_add(SignedDuration::from_hours(hours)).unwrap().to_string()
 }
 
 fn assignments(f: &Fixture) -> Vec<Value> {
@@ -98,11 +109,12 @@ fn assignments(f: &Fixture) -> Vec<Value> {
     vec![
         json!({"id":"101","course":"1","name":"Lab 4 report","due_at":at(48),"points_possible":20.0,"submission_types":["online_upload"],"assignment_group_id":"11","published":true,"submission":lab_sub}),
         json!({"id":"102","course":"2","name":"Reading response 3","due_at":at(-96),"points_possible":10.0,"submission_types":["online_text_entry"],"assignment_group_id":"21","published":true,"submission":{"workflow_state":"unsubmitted","missing":true,"late":false}}),
+        json!({"id":"104","course":"1","name":"Week 7 discussion","due_at":at(100),"points_possible":5.0,"submission_types":["discussion_topic"],"assignment_group_id":"11","published":true,"discussion_topic":{"id":"301"},"submission":{"workflow_state":"unsubmitted"}}),
         json!({"id":"103","course":"2","name":"Essay","due_at":at(240),"points_possible":50.0,"submission_types":["online_upload"],"assignment_group_id":"21","published":true,"submission":{"workflow_state":"unsubmitted","missing":false}}),
     ]
 }
 
-fn route(f: &Fixture, method: &str, target: &str, headers: &str, _body: &str) -> (u16, String, String) {
+fn route(f: &mut Fixture, method: &str, target: &str, headers: &str, body: &str) -> (u16, String, String) {
     if f.token_rejected {
         return (401, r#"{"status":"unauthenticated","errors":[{"message":"Invalid access token."}]}"#.into(), String::new());
     }
@@ -121,8 +133,8 @@ fn route(f: &Fixture, method: &str, target: &str, headers: &str, _body: &str) ->
             let courses: Vec<Value> = ["1", "2"]
                 .iter()
                 .map(|course| {
-                    let mine: Vec<Value> = assignments(f).into_iter().filter(|a| a["course"] == *course).collect();
-                    let nodes: Vec<Value> = mine.iter().map(|a| json!({"_id":a["id"],"name":a["name"],"dueAt":a["due_at"],"pointsPossible":a["points_possible"],"submissionTypes":a["submission_types"],"assignmentGroupId":a["assignment_group_id"],"published":true})).collect();
+                    let mine: Vec<Value> = assignments(&*f).into_iter().filter(|a| a["course"] == *course).collect();
+                    let nodes: Vec<Value> = mine.iter().map(|a| json!({"_id":a["id"],"name":a["name"],"dueAt":a["due_at"],"pointsPossible":a["points_possible"],"submissionTypes":a["submission_types"],"assignmentGroupId":a["assignment_group_id"],"published":true,"discussion":a.get("discussion_topic").map(|t| json!({"_id":t["id"]}))})).collect();
                     let subs: Vec<Value> = mine
                         .iter()
                         .map(|a| {
@@ -150,14 +162,38 @@ fn route(f: &Fixture, method: &str, target: &str, headers: &str, _body: &str) ->
             (200, "[]".into(), "ETag: \"p1\"\r\n".into())
         }
         ("GET", "/api/v1/conversations/unread_count") => ok(json!({"unread_count":"2"})),
-        ("GET", "/api/v1/courses/1/assignments/101") => ok(
-            json!({"id":"101","name":"Lab 4 report","due_at":at(48),"points_possible":20.0,"submission_types":["online_upload"],"allowed_extensions":["pdf","docx"],"allowed_attempts":2,"description":"<p>Use the template <a href=\"/courses/1/files/901/download\">Lab4.docx</a>. Data: <a href=\"https://files.test/x?verifier=abc\">here</a></p>","rubric":[{"id":"r1","description":"Analysis","points":10.0,"long_description":"<p>Explains results</p>"}]}),
-        ),
-        ("GET", "/api/v1/courses/1/assignments/101/submissions/self") => ok(json!({"attempt":0,"submission_comments":[{"author_name":"Ms. Lee","comment":"Nice start","created_at":at(-30)}],"rubric_assessment":{}})),
+        ("POST", "/api/v1/courses/1/assignments/101/submissions") => {
+            f.posts.push(body.to_string());
+            if let Some(code) = f.fail_writes {
+                return (code, r#"{"errors":[{"message":"nope"}]}"#.into(), String::new());
+            }
+            f.attempts += 1;
+            ok(json!({"id":"s1","attempt":f.attempts,"workflow_state":"submitted"}))
+        }
+        ("POST", "/api/v1/courses/1/assignments/101/submissions/self/files") => ok(json!({"upload_url": format!("{}/upload", f.base),"upload_params":{"key":"abc"}})),
+        ("POST", "/upload") => {
+            f.posts.push(format!("upload {} bytes", body.len()));
+            (201, "{}".into(), format!("Location: {}/api/v1/files/555/create_success\r\n", f.base))
+        }
+        ("GET", "/api/v1/files/555/create_success") => ok(json!({"id":"555"})),
+        ("POST", "/api/v1/courses/1/discussion_topics/301/entries") => {
+            f.posts.push(body.to_string());
+            ok(json!({"id":"e9","message":"hi"}))
+        }
+        ("GET", "/api/v1/courses/1/discussion_topics/301/entries") => ok(json!([{"id":"e9"}])),
+        ("GET", "/api/v1/courses/1/discussion_topics/301") => ok(json!({"id":"301","title":"Week 7","locked":false})),
+        ("GET", "/api/v1/courses/1/assignments/101") => ok(json!({
+            "id":"101","name":"Lab 4 report","due_at":at(48),"points_possible":20.0,
+            "submission_types":["online_upload","online_text_entry"],"allowed_extensions":["pdf","docx","txt"],"allowed_attempts":2,"can_submit":true,
+            "submission":{"attempt":f.attempts,"workflow_state":if f.attempts > 0 {"submitted"} else {"unsubmitted"}},
+            "description":"<p>Use the template <a href=\"/courses/1/files/901/download\">Lab4.docx</a>. Data: <a href=\"https://files.test/x?verifier=abc\">here</a></p>",
+            "rubric":[{"id":"r1","description":"Analysis","points":10.0,"long_description":"<p>Explains results</p>"}]
+        })),
+        ("GET", "/api/v1/courses/1/assignments/101/submissions/self") => ok(json!({"attempt":f.attempts,"workflow_state":if f.attempts > 0 {"submitted"} else {"unsubmitted"},"submission_comments":[{"author_name":"Ms. Lee","comment":"Nice start","created_at":at(-30)}],"rubric_assessment":{}})),
         ("GET", p) if p.starts_with("/api/v1/courses/") && p.ends_with("/assignment_groups") => ok(json!([{"id":"11","name":"Labs","group_weight":40.0}])),
         ("GET", p) if p.starts_with("/api/v1/courses/") && p.ends_with("/assignments") => {
             let course = p.split('/').nth(4).unwrap_or("");
-            ok(Value::Array(assignments(f).into_iter().filter(|a| a["course"] == course).collect()))
+            ok(Value::Array(assignments(&*f).into_iter().filter(|a| a["course"] == course).collect()))
         }
         ("GET", p) if p.ends_with("/files") || p.ends_with("/pages") => ok(json!([])),
         _ => (404, r#"{"errors":[{"message":"not found"}]}"#.into(), String::new()),
