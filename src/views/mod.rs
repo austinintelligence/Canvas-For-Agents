@@ -46,6 +46,12 @@ pub fn course_label(snap: &Snapshot, id: &str) -> String {
     snap.courses.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.label().to_string())
 }
 
+/// Work due before its course's term began: leftovers from a copied course, not current work.
+pub fn before_term(snap: &Snapshot, work: &Work) -> bool {
+    let start = snap.courses.iter().find(|c| c.id == work.course).and_then(|c| c.start.as_deref()).and_then(parse_ts);
+    matches!((start, due_ts(work)), (Some(start), Some(due)) if due < start)
+}
+
 pub fn due_ts(work: &Work) -> Option<Timestamp> {
     work.due.as_deref().and_then(parse_ts)
 }

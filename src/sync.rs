@@ -445,7 +445,7 @@ pub fn record_changes(old: &Snapshot, new: &mut Snapshot, now: i64) {
 }
 
 pub fn fmt_num(value: f64) -> String {
-    if (value - value.round()).abs() < 0.005 { format!("{}", value.round() as i64) } else { format!("{value:.1}") }
+    if (value - value.round()).abs() < 0.005 { format!("{}", value.round() as i64) } else { format!("{value:.2}").trim_end_matches('0').to_string() }
 }
 
 #[cfg(test)]

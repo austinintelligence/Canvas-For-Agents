@@ -28,6 +28,7 @@ struct RestCourse {
     course_code: Option<String>,
     #[serde(default)]
     access_restricted_by_date: bool,
+    start_at: Option<String>,
     term: Option<RestTerm>,
     #[serde(default)]
     teachers: Vec<RestPerson>,
@@ -41,6 +42,7 @@ struct RestCourse {
 #[derive(Deserialize)]
 struct RestTerm {
     name: Option<String>,
+    start_at: Option<String>,
 }
 #[derive(Deserialize)]
 struct RestPerson {
@@ -72,32 +74,48 @@ pub fn courses(client: &Client) -> Result<Vec<Course>> {
                 Some(original) if original != name => (original, Some(name)),
                 _ => (name, None),
             };
-            Course { id: id_text(&c.id), code: c.course_code.unwrap_or_default(), name, nickname, term: c.term.and_then(|t| t.name).filter(|t| !t.eq_ignore_ascii_case("default term")), teachers: c.teachers.into_iter().filter_map(|t| t.display_name).collect(), score, grade, hide_totals: c.hide_final_grades, weighted: c.apply_assignment_group_weights, groups: Vec::new() }
+            Course {
+                id: id_text(&c.id),
+                code: c.course_code.unwrap_or_default(),
+                name,
+                nickname,
+                start: c.term.as_ref().and_then(|t| t.start_at.clone()).or(c.start_at),
+                term: c.term.and_then(|t| t.name).filter(|t| !t.eq_ignore_ascii_case("default term")),
+                teachers: c.teachers.into_iter().filter_map(|t| t.display_name).collect(),
+                score,
+                grade,
+                hide_totals: c.hide_final_grades,
+                weighted: c.apply_assignment_group_weights,
+                groups: Vec::new(),
+            }
         })
         .collect())
 }
 
 /// Assignments, own submissions, and grading groups for every course in one GraphQL request
 /// (plus follow-up pages for courses with more than 100 items).
-const DASHBOARD: &str = r#"
-query Dashboard {
-  allCourses {
-    _id
-    applyGroupWeights
-    assignmentGroupsConnection { nodes { _id name groupWeight rules { dropLowest dropHighest neverDrop { _id } } } }
-    assignmentsConnection(filter: {gradingPeriodId: null}, first: 100) {
-      pageInfo { hasNextPage endCursor }
-      nodes { ...A }
-    }
-    submissionsConnection(filter: {states: [unsubmitted, submitted, pending_review, graded]}, first: 100) {
-      pageInfo { hasNextPage endCursor }
-      nodes { ...S }
-    }
-  }
+/// The per-course selection for the dashboard query. Courses are requested by id with aliases
+/// (`c0: course(id: …)`), never via `allCourses`, which also returns every past enrollment
+/// (measured: 28.6 s and 1.27 MB on a real account with prior-year courses).
+const COURSE_FRAGMENT: &str = r#"
+fragment C on Course {
+  _id
+  applyGroupWeights
+  assignmentGroupsConnection { nodes { _id name groupWeight rules { dropLowest dropHighest neverDrop { _id } } } }
+  assignmentsConnection(filter: {gradingPeriodId: null}, first: 100) { pageInfo { hasNextPage endCursor } nodes { ...A } }
+  submissionsConnection(filter: {states: [unsubmitted, submitted, pending_review, graded]}, first: 100) { pageInfo { hasNextPage endCursor } nodes { ...S } }
 }
 fragment A on Assignment { _id name dueAt lockAt unlockAt pointsPossible submissionTypes assignmentGroupId omitFromFinalGrade updatedAt published quiz { _id } discussion { _id } }
 fragment S on Submission { assignmentId state submittedAt gradedAt score grade late missing excused gradeHidden attempt unreadCommentCount }
 "#;
+
+/// Canvas allows 20 aliases per GraphQL request.
+const ALIASES_PER_QUERY: usize = 20;
+
+fn dashboard_query(ids: &[&str]) -> String {
+    let fields: String = ids.iter().enumerate().filter(|(_, id)| id.bytes().all(|b| b.is_ascii_digit() || b == b'~')).map(|(i, id)| format!("c{i}: course(id: \"{id}\") {{ ...C }} ")).collect();
+    format!("query Dashboard {{ {fields}}}{COURSE_FRAGMENT}")
+}
 
 const ASSIGNMENT_PAGE: &str = r#"
 query Page($id: ID!, $after: String) { course(id: $id) { assignmentsConnection(filter: {gradingPeriodId: null}, first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ...A } } } }
@@ -251,9 +269,16 @@ pub fn work(client: &Client, course_ids: &[String]) -> Result<WorkResult> {
 }
 
 fn dashboard(client: &Client, wanted: &BTreeSet<&str>, out: &mut WorkResult) -> Result<BTreeSet<String>> {
-    let response = client.graphql(DASHBOARD, Value::Null)?;
-    let data = response.data.ok_or_else(|| Error::new(Code::Unavailable, "GraphQL returned no data"))?;
-    let courses: Vec<GCourse> = serde_json::from_value(data.get("allCourses").cloned().unwrap_or(Value::Null)).map_err(|e| Error::new(Code::Unavailable, format!("GraphQL shape: {e}")))?;
+    let ids: Vec<&str> = wanted.iter().copied().collect();
+    let mut courses: Vec<GCourse> = Vec::new();
+    for chunk in ids.chunks(ALIASES_PER_QUERY) {
+        let response = client.graphql(&dashboard_query(chunk), Value::Null)?;
+        let data = response.data.ok_or_else(|| Error::new(Code::Unavailable, "GraphQL returned no data"))?;
+        // A course GraphQL cannot serve comes back null; it falls back to REST below.
+        for value in data.as_object().into_iter().flat_map(|o| o.values()).filter(|v| !v.is_null()) {
+            courses.push(serde_json::from_value(value.clone()).map_err(|e| Error::new(Code::Unavailable, format!("GraphQL shape: {e}")))?);
+        }
+    }
     let mut served = BTreeSet::new();
     for course in courses {
         if !wanted.contains(course.id.as_str()) {
@@ -535,7 +560,8 @@ pub fn planner(client: &Client, etag: Option<&str>) -> Result<Option<PlannerResu
                     "discussion_topic" => format!("d{id}"),
                     "quiz" => format!("q{id}"),
                     "announcement" => format!("n{id}"),
-                    other => format!("{other}:{id}"),
+                    // Events and notes have no ref this tool can open.
+                    _ => "-".to_string(),
                 };
                 result.todos.push(Todo { r#ref: reference, course: item.course_id.as_ref().map(id_text), kind: kind.replace('_', " "), title, due: item.plannable_date, done: marked });
             }

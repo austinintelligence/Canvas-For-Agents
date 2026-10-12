@@ -1,5 +1,5 @@
 //! brief · due · grades · changes: the questions students ask most, each answered in one call.
-use super::{course_label, due_ts, fill_meta, parse_day, resolve_course, start_of, work_row};
+use super::{before_term, course_label, due_ts, fill_meta, parse_day, resolve_course, start_of, work_row};
 use crate::err::Result;
 use crate::model::Work;
 use crate::out::{Cell, Row, View};
@@ -36,20 +36,25 @@ pub fn brief(ctx: &mut Ctx, args: BriefArgs) -> Result<View> {
     let mut due: Vec<&Work> = snap.work.iter().filter(|w| in_course(w, course) && state(w, now) == State::Open && due_ts(w).is_some_and(|d| d >= now && d <= horizon)).collect();
     due.sort_by_key(|w| due_ts(w));
     let mut due_rows: Vec<Row> = due.iter().map(|w| work_row(snap, w, now, &tz)).collect();
-    let todos: Vec<Row> = snap
-        .todos
-        .iter()
-        .filter(|t| !t.done && course.is_none_or(|id| t.course.as_deref() == Some(id)))
-        .filter(|t| t.due.as_deref().and_then(parse_ts).is_some_and(|d| d >= now && d <= horizon))
-        .map(|t| Row::new().add("ref", t.r#ref.clone()).add("course", t.course.as_deref().map(|id| course_label(snap, id))).add("title", t.title.clone()).add("due", t.due.as_deref().and_then(parse_ts).map(|d| short_when(d, &tz))).add("state", t.kind.clone()))
-        .collect();
-    due_rows.extend(todos);
+    // Planner to-dos (pages, ungraded discussions, notes) are work; calendar events are not.
+    let todo_row = |t: &crate::model::Todo| Row::new().add("ref", t.r#ref.clone()).add("course", t.course.as_deref().map(|id| course_label(snap, id))).add("title", t.title.clone()).add("due", t.due.as_deref().and_then(parse_ts).map(|d| short_when(d, &tz))).add("state", t.kind.clone());
+    let upcoming: Vec<&crate::model::Todo> = snap.todos.iter().filter(|t| !t.done && course.is_none_or(|id| t.course.as_deref() == Some(id))).filter(|t| t.due.as_deref().and_then(parse_ts).is_some_and(|d| d >= now && d <= horizon)).collect();
+    due_rows.extend(upcoming.iter().filter(|t| t.kind != "calendar event").map(|t| todo_row(t)));
     view.table("due", format!("DUE NEXT {} DAYS", args.days), due_rows, 0);
+    let events: Vec<Row> = upcoming.iter().filter(|t| t.kind == "calendar event").take(8).map(|t| Row::new().add("when", t.due.as_deref().and_then(parse_ts).map(|d| short_when(d, &tz))).add("course", t.course.as_deref().map(|id| course_label(snap, id))).add("title", t.title.clone())).collect();
+    if !events.is_empty() {
+        view.table("events", "CALENDAR", events, 0);
+    }
 
-    let mut missing: Vec<&Work> = snap.work.iter().filter(|w| in_course(w, course) && matches!(state(w, now), State::Missing | State::Overdue)).collect();
+    let all_missing: Vec<&Work> = snap.work.iter().filter(|w| in_course(w, course) && matches!(state(w, now), State::Missing | State::Overdue)).collect();
+    let residue = all_missing.iter().filter(|w| before_term(snap, w)).count();
+    let mut missing: Vec<&Work> = all_missing.into_iter().filter(|w| !before_term(snap, w)).collect();
     missing.sort_by_key(|w| std::cmp::Reverse(due_ts(w)));
     let more = missing.len().saturating_sub(10);
     view.table("missing", "MISSING OR OVERDUE", missing.iter().take(10).map(|w| work_row(snap, w, now, &tz)).collect(), more);
+    if residue > 0 {
+        view.warnings.push(format!("{residue} missing item(s) due before their course's term began are hidden (copied-course leftovers); see `canvas due --missing --all`."));
+    }
 
     let new_rows: Vec<Row> = changes.iter().map(|c| Row::new().add("ref", c.r#ref.clone()).add("course", course_label(snap, &c.course)).add("what", c.what.clone())).collect();
     let new_count = new_rows.len();
@@ -107,7 +112,7 @@ pub fn due(ctx: &mut Ctx, args: DueArgs) -> Result<View> {
     let mut view = View::new("due");
     fill_meta(&mut view, ctx, &sources);
     let mut items: Vec<&Work> = if args.missing {
-        snap.work.iter().filter(|w| course.as_deref().is_none_or(|id| w.course == id) && matches!(state(w, now), State::Missing | State::Overdue)).collect()
+        snap.work.iter().filter(|w| course.as_deref().is_none_or(|id| w.course == id) && matches!(state(w, now), State::Missing | State::Overdue) && (args.all || !before_term(snap, w))).collect()
     } else {
         let start = match &args.from {
             Some(day) => start_of(parse_day(day, &tz)?, &tz),

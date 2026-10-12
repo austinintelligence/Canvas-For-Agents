@@ -31,7 +31,7 @@ out.rs: one View model → text (default) | json | tsv
 - A warm call makes zero requests and needs no token, so `CANVAS_TOKEN_COMMAND` does not run at all.
 
 **One GraphQL request for all coursework.**
-- `allCourses { assignmentsConnection, submissionsConnection, assignmentGroupsConnection }` replaces 1.1's per-course fan-out.
+- Current courses are requested by id with aliases (`c0: course(id: …)`), each with `assignmentsConnection`, `submissionsConnection`, and `assignmentGroupsConnection`. This replaces 1.1's per-course fan-out.
 - Two pitfalls are handled: assignments default to the current grading period (we pass `gradingPeriodId: null`), and submissions default to submitted states only (we pass the states explicitly).
 - Any course GraphQL cannot serve falls back to REST, per course.
 
@@ -89,4 +89,12 @@ HTML-to-text (`html.rs`) and redaction (`redact.rs`) are small modules in this r
 | Peak memory at start | 7.7 MiB | 2.6 MiB |
 | Warm `brief` (whole process, mock fixture) | 4–9 s live, always fetched | 4.1 ms, 0 requests |
 
-Live timings for cold and incremental briefs against a real school are still to be recorded with `scripts/bench.sh`.
+Live, read-only, against a real school account (11 courses, `scripts/bench.sh`):
+
+| | 1.1 | 2.0 |
+|---|---|---|
+| Cold `brief` (empty cache) | 4–9 s per view, several views per question | 4.9 s, 7 requests |
+| Full refresh (`brief --fresh`) | | 3.4 s, 7 requests in one parallel round |
+| Warm `brief` / `due` / `grades` | | 16 ms / 7 ms / 6 ms, 0 requests |
+
+The GraphQL request asks for current courses by id. `allCourses` also returned every past enrollment: 28.6 s and 1.27 MB, against 4.8 s and 117 KB by id.

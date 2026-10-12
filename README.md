@@ -127,6 +127,6 @@ Coding agents already run shell commands, and a CLI with a short skill costs alm
 
 ## Project status
 
-Version 2.0 is in development on the `v2` branch. It is tested end to end against a mock Canvas, covering reads, sync, GraphQL fallback, and the full write path. Live validation against a real school account is the next step.
+Version 2.0 is in development on the `v2` branch. It is tested end to end against a mock Canvas, covering reads, sync, GraphQL fallback, and the full write path. Reads are also verified live against a real school account: a cold `brief` takes about 5 s and a warm one about 16 ms. Writes have not yet been exercised against a live account.
 
 MIT licensed. Contributions are welcome. Start with [AGENTS.md](AGENTS.md).

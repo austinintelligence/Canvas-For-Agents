@@ -130,23 +130,24 @@ fn route(f: &mut Fixture, method: &str, target: &str, headers: &str, body: &str)
             if f.graphql_broken {
                 return ok(json!({"data":null,"errors":[{"message":"boom"}]}));
             }
-            let courses: Vec<Value> = ["1", "2"]
-                .iter()
-                .map(|course| {
-                    let mine: Vec<Value> = assignments(&*f).into_iter().filter(|a| a["course"] == *course).collect();
-                    let nodes: Vec<Value> = mine.iter().map(|a| json!({"_id":a["id"],"name":a["name"],"dueAt":a["due_at"],"pointsPossible":a["points_possible"],"submissionTypes":a["submission_types"],"assignmentGroupId":a["assignment_group_id"],"published":true,"discussion":a.get("discussion_topic").map(|t| json!({"_id":t["id"]}))})).collect();
-                    let subs: Vec<Value> = mine
-                        .iter()
-                        .map(|a| {
-                            let s = &a["submission"];
-                            json!({"assignmentId":a["id"],"state":s["workflow_state"],"submittedAt":s["submitted_at"],"gradedAt":s["graded_at"],"score":s["score"],"grade":s["grade"],"missing":s["missing"],"late":s["late"],"excused":false,"gradeHidden":false,"attempt":s["attempt"],"unreadCommentCount":0})
-                        })
-                        .collect();
-                    let groups = if *course == "1" { json!([{"_id":"11","name":"Labs","groupWeight":40.0,"rules":null},{"_id":"12","name":"Tests","groupWeight":60.0,"rules":{"dropLowest":1,"dropHighest":0,"neverDrop":[]}}]) } else { json!([{"_id":"21","name":"Work","groupWeight":0.0}]) };
-                    json!({"_id":course,"applyGroupWeights":*course == "1","assignmentGroupsConnection":{"nodes":groups},"assignmentsConnection":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":nodes},"submissionsConnection":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":subs}})
-                })
-                .collect();
-            ok(json!({"data":{"allCourses":courses}}))
+            // Aliased per-course query: `c0: course(id: "1") { ...C }`.
+            let wanted: Vec<(String, String)> = body.split("course(id: \\\"").skip(1).filter_map(|rest| rest.split("\\\"").next().map(str::to_string)).enumerate().map(|(i, id)| (format!("c{i}"), id)).collect();
+            let mut courses = serde_json::Map::new();
+            for (alias, course) in wanted.iter().filter(|(_, id)| id == "1" || id == "2") {
+                let course = course.as_str();
+                let mine: Vec<Value> = assignments(&*f).into_iter().filter(|a| a["course"] == course).collect();
+                let nodes: Vec<Value> = mine.iter().map(|a| json!({"_id":a["id"],"name":a["name"],"dueAt":a["due_at"],"pointsPossible":a["points_possible"],"submissionTypes":a["submission_types"],"assignmentGroupId":a["assignment_group_id"],"published":true,"discussion":a.get("discussion_topic").map(|t| json!({"_id":t["id"]}))})).collect();
+                let subs: Vec<Value> = mine
+                    .iter()
+                    .map(|a| {
+                        let s = &a["submission"];
+                        json!({"assignmentId":a["id"],"state":s["workflow_state"],"submittedAt":s["submitted_at"],"gradedAt":s["graded_at"],"score":s["score"],"grade":s["grade"],"missing":s["missing"],"late":s["late"],"excused":false,"gradeHidden":false,"attempt":s["attempt"],"unreadCommentCount":0})
+                    })
+                    .collect();
+                let groups = if course == "1" { json!([{"_id":"11","name":"Labs","groupWeight":40.0,"rules":null},{"_id":"12","name":"Tests","groupWeight":60.0,"rules":{"dropLowest":1,"dropHighest":0,"neverDrop":[]}}]) } else { json!([{"_id":"21","name":"Work","groupWeight":0.0}]) };
+                courses.insert(alias.clone(), json!({"_id":course,"applyGroupWeights":course == "1","assignmentGroupsConnection":{"nodes":groups},"assignmentsConnection":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":nodes},"submissionsConnection":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":subs}}));
+            }
+            ok(json!({"data": Value::Object(courses)}))
         }
         ("GET", "/api/v1/announcements") => {
             let mut list = vec![json!({"id":"201","title":"Lab moved to room 204","posted_at":at(-20),"context_code":"course_1","message":"<p>See you there</p>"})];

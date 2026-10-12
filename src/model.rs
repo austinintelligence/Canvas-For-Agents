@@ -55,6 +55,9 @@ pub struct Course {
     pub nickname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub term: Option<String>,
+    /// When the course's term (or the course) started; work due before it is copied-course residue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub teachers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,8 +74,17 @@ pub struct Course {
 
 impl Course {
     /// The short label shown in tables: nickname, else course code, else name.
+    /// Schools often encode teacher and section into the code (`English 12-Lambert-4054 10`);
+    /// the part before the first `-` is what students call the class.
     pub fn label(&self) -> &str {
-        self.nickname.as_deref().filter(|s| !s.is_empty()).or(Some(self.code.as_str()).filter(|s| !s.is_empty())).unwrap_or(&self.name)
+        if let Some(nick) = self.nickname.as_deref().filter(|s| !s.is_empty()) {
+            return nick;
+        }
+        let code = if self.code.is_empty() { self.name.as_str() } else { self.code.as_str() };
+        match code.split_once('-') {
+            Some((head, tail)) if code.len() > 16 && !head.trim().is_empty() && tail.chars().any(|c| c.is_ascii_digit()) && tail.chars().any(char::is_alphabetic) => head.trim(),
+            _ => code,
+        }
     }
 }
 
@@ -309,5 +321,18 @@ mod tests {
         assert_eq!(Ref::from_url("/courses/5"), Some(Ref::Course("5".into())));
         assert_eq!(Ref::from_url("https://s.instructure.com/courses/x/assignments/2"), Some(Ref::Assignment("2".into())));
         assert_eq!(Ref::from_url("https://example.com/other"), None);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::Course;
+
+    #[test]
+    fn labels_drop_teacher_and_section_but_keep_years() {
+        let label = |code: &str| Course { code: code.into(), ..Default::default() }.label().to_string();
+        assert_eq!(label("English 12-Lambert-4054 10"), "English 12");
+        assert_eq!(label("BAHS Student Life 26-27"), "BAHS Student Life 26-27");
+        assert_eq!(label("BIO"), "BIO");
     }
 }
