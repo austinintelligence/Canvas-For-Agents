@@ -217,8 +217,14 @@ pub fn work(client: &Client, course_ids: &[String]) -> Result<WorkResult> {
     let mut result = WorkResult { work: Vec::new(), groups: BTreeMap::new(), gaps: Vec::new() };
     let mut served = BTreeSet::new();
     if crate::config::non_empty_env("CANVAS_NO_GRAPHQL").is_none() {
-        match dashboard(client, &wanted, &mut result) {
-            Ok(ids) => served = ids,
+        // Collect into a scratch result so a failure halfway leaves nothing behind (no duplicates).
+        let mut scratch = WorkResult { work: Vec::new(), groups: BTreeMap::new(), gaps: Vec::new() };
+        match dashboard(client, &wanted, &mut scratch) {
+            Ok(ids) => {
+                served = ids;
+                result.work.extend(scratch.work);
+                result.groups.extend(scratch.groups);
+            }
             Err(error) if matches!(error.code, Code::AuthInvalid | Code::NetworkBlocked | Code::RateLimited) => return Err(error),
             Err(_) => {}
         }
@@ -500,7 +506,7 @@ pub fn planner(client: &Client, etag: Option<&str>) -> Result<Option<PlannerResu
     let mut next = first.next.clone();
     while let Some(url) = next.take() {
         if items.len() > 1000 {
-            break;
+            return Err(Error::new(Code::Unavailable, "more than 1000 planner items; the planner list is incomplete"));
         }
         let path = url::Url::parse(&url).ok().filter(|u| u.host_str() == client.base_url().host_str()).map(|u| format!("{}?{}", u.path(), u.query().unwrap_or("")));
         let Some(path) = path else { break };
@@ -508,7 +514,9 @@ pub fn planner(client: &Client, etag: Option<&str>) -> Result<Option<PlannerResu
         items.extend(page_items);
         next = more;
     }
-    let mut result = PlannerResult { etag: first.etag, done: BTreeSet::new(), todos: Vec::new() };
+    // The ETag only covers the first page; with more pages, never trust a later 304.
+    let etag = if first.next.is_some() { None } else { first.etag };
+    let mut result = PlannerResult { etag, done: BTreeSet::new(), todos: Vec::new() };
     for item in items {
         let kind = item.plannable_type.unwrap_or_default();
         let id = item.plannable_id.as_ref().map(id_text).unwrap_or_default();

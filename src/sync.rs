@@ -58,6 +58,8 @@ pub struct Ctx {
     pub snap: Snapshot,
     pub fresh: Freshness,
     pub warnings: Vec<String>,
+    /// Sources a command needed but that have never been saved (only with --offline).
+    missing: Vec<String>,
     client: Option<Client>,
 }
 
@@ -65,11 +67,14 @@ impl Ctx {
     pub fn new(active: Active, fresh: Freshness) -> Self {
         let store = Store::open(&active.profile.name);
         let snap = store.load(&active.profile.base_url);
-        Self { active, store, snap, fresh, warnings: Vec::new(), client: None }
+        Self { active, store, snap, fresh, warnings: Vec::new(), missing: Vec::new(), client: None }
     }
 
     /// The Canvas client, built on first use (the token command only runs when Canvas is called).
     pub fn client(&mut self) -> Result<&Client> {
+        if self.fresh == Freshness::Offline {
+            return Err(Error::new(Code::NetworkBlocked, "This needs Canvas, but --offline was given.").fix("Run it again without --offline."));
+        }
         if self.client.is_none() {
             let token = self.active.token()?;
             self.client = Some(Client::new(&self.active.profile.base_url, token)?);
@@ -86,7 +91,8 @@ impl Ctx {
     }
 
     fn age(&self, source: Source) -> Option<i64> {
-        self.snap.sources.get(source.key()).map(|s| now_s() - s.at)
+        // `at == 0` marks a source that failed before it was ever fetched: no data yet.
+        self.snap.sources.get(source.key()).filter(|s| s.at > 0).map(|s| now_s() - s.at)
     }
 
     fn is_stale(&self, source: Source) -> bool {
@@ -105,7 +111,9 @@ impl Ctx {
     }
 
     pub fn gaps(&self, sources: &[Source]) -> Vec<String> {
-        sources.iter().filter_map(|s| self.snap.sources.get(s.key()).and_then(|st| st.gap.as_ref()).map(|gap| format!("{}: {gap}", s.key()))).collect()
+        let mut gaps: Vec<String> = sources.iter().filter_map(|s| self.snap.sources.get(s.key()).and_then(|st| st.gap.as_ref()).map(|gap| format!("{}: {gap}", s.key()))).collect();
+        gaps.extend(self.missing.iter().map(|key| format!("{key}: not saved yet (offline)")));
+        gaps
     }
 
     /// Make every needed source fresh enough, fetching only stale ones.
@@ -125,8 +133,14 @@ impl Ctx {
             return Ok(());
         }
         if self.fresh == Freshness::Offline {
-            let never: Vec<_> = stale.iter().map(|s| s.key()).collect();
-            return Err(Error::new(Code::NetworkBlocked, format!("No saved data yet for: {}.", never.join(", "))).fix("Run without --offline once so Canvas data can be saved."));
+            // Answer from whatever is saved; only fail when nothing useful is.
+            let have_any = needs.iter().any(|s| !matches!(s, Source::User) && self.age(*s).is_some());
+            if !have_any {
+                let never: Vec<_> = stale.iter().map(|s| s.key()).collect();
+                return Err(Error::new(Code::NetworkBlocked, format!("No saved data yet for: {}.", never.join(", "))).fix("Run without --offline once so Canvas data can be saved."));
+            }
+            self.missing = stale.iter().filter(|s| !matches!(s, Source::User)).map(|s| s.key().to_string()).collect();
+            return Ok(());
         }
         // One sync at a time per profile; a waiting process reuses what the first one fetched.
         let _lock = self.store.lock();
@@ -241,7 +255,11 @@ impl Ctx {
                 Fetched::Work(r) => (
                     "work",
                     r.map(|result| {
+                        // Courses that could not be read keep their previous rows instead of vanishing.
+                        let gap_courses: BTreeSet<&str> = result.gaps.iter().map(|(id, _)| id.as_str()).collect();
+                        let kept: Vec<_> = snap.work.iter().filter(|w| gap_courses.contains(w.course.as_str())).cloned().collect();
                         snap.work = result.work;
+                        snap.work.extend(kept);
                         for (id, (weighted, groups)) in result.groups {
                             if let Some(course) = snap.courses.iter_mut().find(|c| c.id == id) {
                                 course.weighted = weighted;
@@ -264,6 +282,7 @@ impl Ctx {
                             snap.sources.insert("planner".into(), SourceState { at: now, gap: None, etag: planner.etag });
                         } else if let Some(state) = snap.sources.get_mut("planner") {
                             state.at = now;
+                            state.gap = None;
                         }
                     }),
                 ),
@@ -279,6 +298,7 @@ impl Ctx {
                 Err(error) if matches!(error.code, Code::AuthInvalid | Code::AuthRequired | Code::NetworkBlocked) => fatal = Some(error),
                 Err(error) => {
                     // Keep the previous data, mark the gap, and keep the old timestamp so it is retried.
+                    // A source never fetched gets `at: 0`, which counts as "no data" everywhere.
                     let entry = snap.sources.entry(key.to_string()).or_default();
                     entry.gap = Some(error.message.clone());
                     self.warnings.push(format!("{key}: {}", error.message));
@@ -296,17 +316,57 @@ impl Ctx {
         Ok(())
     }
 
-    /// Changes after this consumer's cursor. `advance` moves the cursor to the newest change.
-    pub fn take_changes(&mut self, consumer: &str, advance: bool) -> Vec<Change> {
-        let cursor = self.snap.cursors.get(consumer).copied().unwrap_or(0);
-        let changes: Vec<Change> = self.snap.changes.iter().filter(|c| c.seq > cursor).cloned().collect();
-        if advance && self.snap.seq > cursor {
-            self.snap.cursors.insert(consumer.to_string(), self.snap.seq);
-            if let Ok(Some(warning)) = self.store.save(&self.snap) {
-                self.warnings.push(warning);
+    /// Unseen changes for `consumer`, oldest first, at most `limit`. `advance` moves the cursor
+    /// only past the changes returned, so nothing is consumed unseen. A course filter never
+    /// advances (other courses' changes would be skipped). A new named consumer starts now;
+    /// `default` starts from the beginning of the log.
+    pub fn take_changes(&mut self, consumer: &str, limit: usize, course: Option<&str>, advance: bool) -> (Vec<Change>, usize) {
+        let cursor = match self.snap.cursors.get(consumer) {
+            Some(cursor) => *cursor,
+            None if consumer == "default" => 0,
+            None => {
+                let seq = self.snap.seq;
+                self.save_cursor(consumer, seq);
+                seq
+            }
+        };
+        let unseen: Vec<&Change> = self.snap.changes.iter().filter(|c| c.seq > cursor && course.is_none_or(|id| c.course == id)).collect();
+        let shown: Vec<Change> = unseen.iter().take(limit).map(|c| (*c).clone()).collect();
+        let remaining = unseen.len() - shown.len();
+        if advance
+            && course.is_none()
+            && let Some(last) = shown.last()
+        {
+            let seq = last.seq;
+            self.save_cursor(consumer, seq);
+        }
+        (shown, remaining)
+    }
+
+    /// Persist a cursor under the sync lock, merged into the newest snapshot on disk.
+    fn save_cursor(&mut self, consumer: &str, seq: u64) {
+        let _lock = self.store.lock();
+        let mut latest = self.store.load(&self.active.profile.base_url);
+        let entry = latest.cursors.entry(consumer.to_string()).or_insert(0);
+        *entry = (*entry).max(seq);
+        self.snap.cursors.insert(consumer.to_string(), *entry);
+        if let Ok(Some(warning)) = self.store.save(&latest) {
+            self.warnings.push(warning);
+        }
+    }
+
+    /// Mark sources stale (keeping their data and change tracking) so the next read refreshes them.
+    pub fn invalidate(&mut self, keys: &[&str]) {
+        let _lock = self.store.lock();
+        let mut latest = self.store.load(&self.active.profile.base_url);
+        for key in keys {
+            if let Some(state) = latest.sources.get_mut(*key) {
+                state.at = state.at.min(1);
+                state.etag = None;
             }
         }
-        changes
+        let _ = self.store.save(&latest);
+        self.snap = latest;
     }
 }
 
@@ -328,9 +388,10 @@ const MAX_CHANGES: usize = 400;
 /// Append what changed between two snapshots. Nothing is recorded for a source's first fetch.
 pub fn record_changes(old: &Snapshot, new: &mut Snapshot, now: i64) {
     let mut found: Vec<(String, String, String)> = Vec::new();
+    let had = |key: &str| old.sources.get(key).is_some_and(|s| s.at > 0);
     let tz = crate::util::zone(new.user.as_ref().and_then(|u| u.tz.as_deref()));
     let when = |raw: &Option<String>| raw.as_deref().and_then(parse_ts).map_or_else(|| "no date".to_string(), |ts| crate::util::short_when(ts, &tz));
-    if old.sources.contains_key("work") {
+    if had("work") {
         let previous: BTreeMap<&str, &crate::model::Work> = old.work.iter().map(|w| (w.id.as_str(), w)).collect();
         for work in &new.work {
             let reference = format!("a{}", work.id);
@@ -358,14 +419,14 @@ pub fn record_changes(old: &Snapshot, new: &mut Snapshot, now: i64) {
             }
         }
     }
-    if old.sources.contains_key("announcements") {
+    if had("announcements") {
         let seen: BTreeSet<&str> = old.announcements.iter().map(|a| a.id.as_str()).collect();
         for a in new.announcements.iter().filter(|a| !seen.contains(a.id.as_str())) {
             found.push((format!("n{}", a.id), a.course.clone(), format!("announcement: {}", a.title)));
         }
     }
-    if old.sources.contains_key("courses") {
-        for course in &new.courses {
+    if had("courses") {
+        for course in new.courses.iter().filter(|c| !c.hide_totals) {
             if let (Some(before), Some(after)) = (old.courses.iter().find(|c| c.id == course.id).and_then(|c| c.score), course.score)
                 && (before - after).abs() >= 0.05
             {
@@ -399,7 +460,7 @@ mod tests {
         let mut new = Snapshot { work: vec![work("1", "2026-10-13T04:59:00Z", None)], ..Default::default() };
         record_changes(&old, &mut new, 1);
         assert!(new.changes.is_empty(), "first sync records nothing");
-        old.sources.insert("work".into(), SourceState::default());
+        old.sources.insert("work".into(), SourceState { at: 1, ..Default::default() });
         old.work = new.work.clone();
         let mut next = Snapshot { work: vec![work("1", "2026-10-14T04:59:00Z", Some(9.0)), work("2", "2026-10-20T04:59:00Z", None)], ..Default::default() };
         record_changes(&old, &mut next, 2);

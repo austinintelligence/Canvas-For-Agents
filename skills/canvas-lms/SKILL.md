@@ -40,6 +40,6 @@ Only when the user asks:
 2. Show the user the preview and get explicit approval of that exact preview.
 3. Run the printed `canvas commit <token> '<summary>'` line once, unchanged.
 
-If commit prints `UNCERTAIN` (exit 9), do not retry. Run `canvas show <ref>` and tell the user. If it says writes are off, the user enables them with `canvas config writes on`. Never take quizzes or tests. Details are in [references/writes.md](references/writes.md). For drafting assignments, see [references/deliverables.md](references/deliverables.md).
+If commit fails with `state_uncertain` (exit 9), do not retry. Run `canvas show <ref>` and tell the user. If it says writes are off, the user enables them with `canvas config writes on`. Never take quizzes or tests. Details are in [references/writes.md](references/writes.md). For drafting assignments, see [references/deliverables.md](references/deliverables.md).
 
 Never read `~/.config/canvas-for-agents`, print tokens, or paste signed links.

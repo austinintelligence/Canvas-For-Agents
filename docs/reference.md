@@ -267,8 +267,7 @@ Arguments:
   <REFS>...  
 
 Options:
-      --to <TO>            Destination folder (created if missing) [default: .]
-      --overwrite          Replace existing files instead of adding a numbered copy
+      --to <TO>            Destination folder inside the current folder (created if missing); existing files are never replaced [default: .]
       --format <FORMAT>    Output: text (default, compact), json, or tsv (tables, tab-separated) [env: CANVAS_FORMAT=] [default: text] [possible values: text, json, tsv]
       --json               Shorthand for --format json
       --fields <FIELDS>    Keep only these fields in rows (comma separated, e.g. ref,title,due)

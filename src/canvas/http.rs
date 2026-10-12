@@ -76,7 +76,17 @@ impl Client {
                 items.truncate(cap);
                 return Ok((items, response.next.is_some()));
             }
-            url = response.next.as_deref().map(url::Url::parse).transpose().ok().flatten().filter(|next| self.same_origin(next));
+            url = match response.next.as_deref().map(url::Url::parse) {
+                None => None,
+                Some(Ok(next)) if self.same_origin(&next) => Some(next),
+                // Behind some proxies Canvas emits http:// or another port for the same host: rebase it.
+                Some(Ok(next)) if next.host_str() == self.base.host_str() => {
+                    let mut rebased = self.url(next.path(), &[])?;
+                    rebased.set_query(next.query());
+                    Some(rebased)
+                }
+                _ => return Err(Error::new(Code::Unavailable, "Canvas returned a pagination link to another site; the list may be incomplete.")),
+            };
         }
         Ok((items, false))
     }
@@ -130,7 +140,7 @@ impl Client {
             if !same {
                 check_transfer_url(&url, loopback_canvas)?;
             }
-            let mut request = self.agent.get(url.as_str());
+            let mut request = self.agent.get(url.as_str()).config().timeout_global(Some(Duration::from_secs(1800))).build();
             if same {
                 request = request.header("Authorization", &format!("Bearer {}", self.token));
             }
@@ -169,7 +179,7 @@ impl Client {
     pub fn upload(&self, url: &url::Url, content_type: &str, body: Vec<u8>) -> Result<(u16, Option<String>, Vec<u8>)> {
         let loopback_canvas = crate::config::is_loopback(self.base.host_str().unwrap_or(""));
         check_transfer_url(url, loopback_canvas)?;
-        let mut response = self.agent.post(url.as_str()).header("Content-Type", content_type).send(&body[..]).map_err(transport_error)?;
+        let mut response = self.agent.post(url.as_str()).config().timeout_global(Some(Duration::from_secs(1800))).build().header("Content-Type", content_type).send(&body[..]).map_err(transport_error)?;
         let status = response.status().as_u16();
         let location = response.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
         let bytes = response.body_mut().with_config().limit(MAX_BODY).read_to_vec().unwrap_or_default();

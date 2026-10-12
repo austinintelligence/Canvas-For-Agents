@@ -72,6 +72,14 @@ fn freshness(global: &cli::Global) -> Result<Freshness> {
 }
 
 fn dispatch(cli: Cli, options: &Options) -> Result<String> {
+    // A preview the user approves must never be cut short by the output budget.
+    let preview_options;
+    let options = if matches!(cli.command, Command::Prepare { .. }) {
+        preview_options = Options { format: options.format, fields: Vec::new(), budget: usize::MAX };
+        &preview_options
+    } else {
+        options
+    };
     let global = cli.global.clone();
     let fresh = freshness(&global)?;
     let profile = global.profile.as_deref();
@@ -103,7 +111,7 @@ fn dispatch(cli: Cli, options: &Options) -> Result<String> {
         Command::Changes { consumer, peek, course } => views::academic::changes(&mut ctx()?, &consumer, peek, course).map(render),
         Command::Show { refs, full } => views::show::show(&mut ctx()?, &refs, full).map(render),
         Command::Find { query, kind, course, limit } => views::find::find(&mut ctx()?, views::find::FindArgs { query: query.join(" "), kinds: kind, course, limit }).map(render),
-        Command::Get { refs, to, overwrite } => views::show::get(&mut ctx()?, &refs, &to, overwrite).map(render),
+        Command::Get { refs, to } => views::show::get(&mut ctx()?, &refs, &to).map(render),
         Command::Course { course, modules, syllabus } => views::course::course(&mut ctx()?, &course, modules, syllabus).map(render),
         Command::Sync { if_stale, quiet } => {
             let view = admin::sync(&mut ctx()?, if_stale)?;

@@ -46,6 +46,7 @@ pub struct FileStamp {
 
 impl FileStamp {
     pub fn read(path: &Path) -> Result<(FileStamp, Vec<u8>)> {
+        crate::config::check_sendable_path(path)?;
         let meta = std::fs::symlink_metadata(path).map_err(|_| Error::usage(format!("{} does not exist.", path.display())))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(Error::usage("The upload must be a regular file (not a folder or symbolic link)."));
@@ -108,6 +109,9 @@ pub struct Before {
     pub details: Vec<(String, String)>,
     pub attempt: u32,
     pub override_id: Option<String>,
+    /// Comments on the submission before a comment op, so verification needs a new one.
+    #[serde(default)]
+    pub comments: u32,
 }
 
 pub fn preflight(client: &Client, op: &Op, p: &Payload) -> Result<Before> {
@@ -132,13 +136,14 @@ pub fn preflight(client: &Client, op: &Op, p: &Payload) -> Result<Before> {
             }
             details.push(("effect".into(), "the instructor will see this submission; it cannot be withdrawn".into()));
             let digest = digest(&[a.get("updated_at"), a.get("lock_at"), a.get("due_at"), sub.and_then(|s| s.get("attempt")), sub.and_then(|s| s.get("workflow_state"))]);
-            Ok(Before { digest, label: a.get("name").and_then(Value::as_str).unwrap_or("").into(), details, attempt, override_id: None })
+            Ok(Before { digest, label: a.get("name").and_then(Value::as_str).unwrap_or("").into(), details, attempt, override_id: None, comments: 0 })
         }
         Op::Comment => {
             let a: Value = client.get(&format!("/api/v1/courses/{course}/assignments/{target}"), &[])?;
-            let sub: Value = client.get(&format!("/api/v1/courses/{course}/assignments/{target}/submissions/self"), &[])?;
+            let sub: Value = client.get(&format!("/api/v1/courses/{course}/assignments/{target}/submissions/self"), &[("include[]", "submission_comments".into())])?;
             let attempt = sub.get("attempt").and_then(Value::as_u64).unwrap_or(0) as u32;
-            Ok(Before { digest: digest(&[a.get("id")]), label: a.get("name").and_then(Value::as_str).unwrap_or("").into(), details: vec![("effect".into(), "a submission comment the instructor will see".into())], attempt, override_id: None })
+            let comments = sub.get("submission_comments").and_then(Value::as_array).map_or(0, |c| c.len() as u32);
+            Ok(Before { digest: digest(&[a.get("id")]), label: a.get("name").and_then(Value::as_str).unwrap_or("").into(), details: vec![("effect".into(), "a submission comment the instructor will see".into())], attempt, override_id: None, comments })
         }
         Op::Reply => {
             let t: Value = client.get(&format!("/api/v1/courses/{course}/discussion_topics/{target}"), &[])?;
@@ -146,20 +151,20 @@ pub fn preflight(client: &Client, op: &Op, p: &Payload) -> Result<Before> {
                 return Err(Error::new(Code::PermissionDenied, "That discussion is locked for replies."));
             }
             let audience = if t.get("is_announcement").and_then(Value::as_bool) == Some(true) { "a reply to an announcement" } else { "a discussion post visible to the class" };
-            Ok(Before { digest: digest(&[t.get("id"), t.get("locked")]), label: t.get("title").and_then(Value::as_str).unwrap_or("").into(), details: vec![("effect".into(), audience.into())], attempt: 0, override_id: None })
+            Ok(Before { digest: digest(&[t.get("id"), t.get("locked")]), label: t.get("title").and_then(Value::as_str).unwrap_or("").into(), details: vec![("effect".into(), audience.into())], attempt: 0, override_id: None, comments: 0 })
         }
         Op::Message => {
             let names: Vec<&str> = p.recipients.iter().map(|(_, n)| n.as_str()).collect();
-            Ok(Before { digest: String::new(), label: p.subject.clone().unwrap_or_default(), details: vec![("to".into(), names.join(", ")), ("effect".into(), "a Canvas inbox message".into())], attempt: 0, override_id: None })
+            Ok(Before { digest: String::new(), label: p.subject.clone().unwrap_or_default(), details: vec![("to".into(), names.join(", ")), ("effect".into(), "a Canvas inbox message".into())], attempt: 0, override_id: None, comments: 0 })
         }
         Op::Done | Op::Undone => {
             let a: Value = client.get(&format!("/api/v1/courses/{course}/assignments/{target}"), &[])?;
             let overrides: Vec<Value> = client.get_all("/api/v1/planner/overrides", &[("per_page", "100".into())], 2000)?.0;
             let existing = overrides.iter().find(|o| o.get("plannable_type").and_then(Value::as_str) == Some("assignment") && o.get("plannable_id").map(id_text).as_deref() == Some(target)).and_then(|o| o.get("id")).map(id_text);
             let effect = if *op == Op::Done { "marks it done in your planner (only you see this)" } else { "marks it not done in your planner" };
-            Ok(Before { digest: String::new(), label: a.get("name").and_then(Value::as_str).unwrap_or("").into(), details: vec![("effect".into(), effect.into())], attempt: 0, override_id: existing })
+            Ok(Before { digest: String::new(), label: a.get("name").and_then(Value::as_str).unwrap_or("").into(), details: vec![("effect".into(), effect.into())], attempt: 0, override_id: existing, comments: 0 })
         }
-        Op::Note => Ok(Before { digest: String::new(), label: p.title.clone().unwrap_or_default(), details: vec![("date".into(), p.date.clone().unwrap_or_default()), ("effect".into(), "a personal planner note (only you see this)".into())], attempt: 0, override_id: None }),
+        Op::Note => Ok(Before { digest: String::new(), label: p.title.clone().unwrap_or_default(), details: vec![("date".into(), p.date.clone().unwrap_or_default()), ("effect".into(), "a personal planner note (only you see this)".into())], attempt: 0, override_id: None, comments: 0 }),
     }
 }
 
@@ -304,7 +309,9 @@ pub fn verify(client: &Client, op: &Op, p: &Payload, before: &Before, response: 
         Op::Comment => {
             let sub: Value = client.get(&format!("/api/v1/courses/{course}/assignments/{target}/submissions/self"), &[("include[]", "submission_comments".into())])?;
             let expected = p.text.as_deref().unwrap_or("").trim();
-            let found = sub.get("submission_comments").and_then(Value::as_array).is_some_and(|c| c.iter().any(|c| c.get("comment").and_then(Value::as_str).is_some_and(|t| t.trim() == expected)));
+            let list = sub.get("submission_comments").and_then(Value::as_array);
+            let grew = list.is_some_and(|c| c.len() as u32 > before.comments);
+            let found = grew && list.is_some_and(|c| c.iter().any(|c| c.get("comment").and_then(Value::as_str).is_some_and(|t| t.trim() == expected)));
             if found { Ok("comment is visible on the submission".into()) } else { fail("comment not found") }
         }
         Op::Reply => {

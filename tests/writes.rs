@@ -135,3 +135,26 @@ fn replies_go_to_graded_discussions_and_quizzes_are_refused() {
     let read_only = Command::new(env!("CARGO_BIN_EXE_canvas")).args(["commit", "p_00000000000000000000", "x"]).env("CANVAS_HOME", &home).env("CANVAS_BASE_URL", &mock.base).env("CANVAS_ACCESS_TOKEN", "t").output().unwrap();
     assert_eq!(read_only.status.code(), Some(8));
 }
+
+#[test]
+fn private_files_are_never_sent_and_previews_are_complete() {
+    let mock = Canvas::start(Fixture::default());
+    let home = temp();
+    let secret = home.join("config").join("notes.txt");
+    std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    std::fs::write(&secret, "token 1234~abc").unwrap();
+    let refused = canvas(&home, &mock.base, true, &["prepare", "comment", "a101", "--text-file", secret.to_str().unwrap()]);
+    assert_eq!(refused.code, 7, "config folder is private: {}", refused.stdout);
+    let hidden = home.join(".env");
+    std::fs::write(&hidden, "SECRET=1").unwrap();
+    let refused = canvas(&home, &mock.base, true, &["prepare", "submit", "a101", "--file", hidden.to_str().unwrap()]);
+    assert_eq!(refused.code, 7, "hidden files are private: {}", refused.stdout);
+
+    let long = home.join("essay.txt");
+    let text = format!("{} THE-END", "word ".repeat(4000));
+    std::fs::write(&long, &text).unwrap();
+    let prepared = canvas(&home, &mock.base, true, &["prepare", "submit", "a101", "--text-file", long.to_str().unwrap()]);
+    assert_eq!(prepared.code, 0, "{}", prepared.stdout);
+    assert!(prepared.stdout.contains("THE-END"), "the whole text is previewed despite the default budget");
+    assert!(prepared.stdout.contains("command: canvas commit "), "the commit line is never cut");
+}

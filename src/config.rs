@@ -153,6 +153,19 @@ pub fn restrict(path: &Path, mode: u32) {
     }
 }
 
+/// Files an agent may send to Canvas (text files, uploads): never Canvas's own config or state,
+/// and never anything inside a hidden folder or hidden file (~/.ssh, ~/.aws, .env, …).
+pub fn check_sendable_path(path: &Path) -> Result<PathBuf> {
+    let absolute = fs::canonicalize(path).map_err(|_| Error::usage(format!("{} does not exist.", path.display())))?;
+    let hidden = absolute.components().any(|c| matches!(c, std::path::Component::Normal(name) if name.to_string_lossy().starts_with('.')));
+    let canvas_dirs = dirs().map(|d| [d.config, d.state]).into_iter().flatten().chain([env::temp_dir().join(APP)]).filter_map(|d| fs::canonicalize(&d).ok());
+    let inside_canvas = canvas_dirs.into_iter().any(|d| absolute.starts_with(&d)) || absolute.to_string_lossy().contains(APP);
+    if hidden || inside_canvas {
+        return Err(Error::new(Code::PermissionDenied, format!("{} is private (a hidden or Canvas-for-Agents file) and cannot be sent to Canvas.", path.display())).fix("Copy the content into a normal file in the project folder."));
+    }
+    Ok(absolute)
+}
+
 pub fn normalize_base_url(raw: &str) -> Result<String> {
     let invalid = || Error::new(Code::Usage, "Enter the full Canvas web address, such as https://your-school.instructure.com.");
     let raw = raw.trim();

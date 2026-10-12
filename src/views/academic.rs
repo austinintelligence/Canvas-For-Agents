@@ -26,7 +26,7 @@ pub fn brief(ctx: &mut Ctx, args: BriefArgs) -> Result<View> {
     ctx.ensure(BRIEF_SOURCES)?;
     let course = args.course.as_deref().map(|raw| resolve_course(ctx, raw).map(|c| c.id.clone())).transpose()?;
     let course = course.as_deref();
-    let changes = ctx.take_changes(&args.consumer, !args.peek);
+    let (changes, unshown) = ctx.take_changes(&args.consumer, 15, course, !args.peek);
     let (now, tz) = (now(), ctx.tz());
     let snap = &ctx.snap;
     let horizon = now.checked_add(SignedDuration::from_hours(24 * args.days)).unwrap_or(now);
@@ -51,9 +51,9 @@ pub fn brief(ctx: &mut Ctx, args: BriefArgs) -> Result<View> {
     let more = missing.len().saturating_sub(10);
     view.table("missing", "MISSING OR OVERDUE", missing.iter().take(10).map(|w| work_row(snap, w, now, &tz)).collect(), more);
 
-    let new_rows: Vec<Row> = changes.iter().rev().filter(|c| course.is_none_or(|id| c.course == id)).take(15).map(|c| Row::new().add("ref", c.r#ref.clone()).add("course", course_label(snap, &c.course)).add("what", c.what.clone())).collect();
+    let new_rows: Vec<Row> = changes.iter().map(|c| Row::new().add("ref", c.r#ref.clone()).add("course", course_label(snap, &c.course)).add("what", c.what.clone())).collect();
     let new_count = new_rows.len();
-    view.table("new", "NEW SINCE LAST CHECK", new_rows, changes.len().saturating_sub(15));
+    view.table("new", "NEW SINCE LAST CHECK (oldest first)", new_rows, unshown);
 
     let week_ago = now.checked_sub(SignedDuration::from_hours(24 * 7)).unwrap_or(now);
     let mut graded: Vec<&Work> = snap.work.iter().filter(|w| in_course(w, course) && state(w, now) == State::Graded && w.sub.as_ref().and_then(|s| s.graded.as_deref()).and_then(parse_ts).is_some_and(|g| g >= week_ago)).collect();
@@ -64,7 +64,7 @@ pub fn brief(ctx: &mut Ctx, args: BriefArgs) -> Result<View> {
         snap.announcements.iter().filter(|a| course.is_none_or(|id| a.course == id) && a.posted.as_deref().and_then(parse_ts).is_some_and(|p| p >= week_ago)).take(6).map(|a| Row::new().add("ref", format!("n{}", a.id)).add("course", course_label(snap, &a.course)).add("title", a.title.clone()).add("posted", a.posted.as_deref().and_then(parse_ts).map(|p| short_date(p, &tz)))).collect();
     view.table("announcements", "ANNOUNCEMENTS THIS WEEK", announcements, 0);
 
-    let grades: Vec<String> = snap.courses.iter().filter(|c| course.is_none_or(|id| c.id == id)).filter_map(|c| c.score.map(|s| format!("{} {}%{}", c.label(), fmt_num(s), c.grade.as_deref().map(|g| format!(" {g}")).unwrap_or_default()))).collect();
+    let grades: Vec<String> = snap.courses.iter().filter(|c| course.is_none_or(|id| c.id == id)).filter(|c| !c.hide_totals).filter_map(|c| c.score.map(|s| format!("{} {}%{}", c.label(), fmt_num(s), c.grade.as_deref().map(|g| format!(" {g}")).unwrap_or_default()))).collect();
     let mut pairs = vec![("grades", Cell::Text(if grades.is_empty() { "not shown by Canvas".into() } else { grades.join(" · ") }))];
     if let Some(unread) = snap.inbox_unread.filter(|n| *n > 0) {
         pairs.push(("inbox", Cell::Text(format!("{unread} unread message{} (canvas inbox)", if unread == 1 { "" } else { "s" }))));
@@ -76,6 +76,9 @@ pub fn brief(ctx: &mut Ctx, args: BriefArgs) -> Result<View> {
     }
     if let Some(first) = missing.first() {
         view.next.push(format!("canvas show a{}", first.id));
+    }
+    if unshown > 0 {
+        view.next.push("canvas changes (more new items)".into());
     }
     view.next.push("canvas due --days 14".into());
     if let Some(marker) = args.quiet_unless_new.filter(|_| new_count == 0) {
@@ -112,7 +115,7 @@ pub fn due(ctx: &mut Ctx, args: DueArgs) -> Result<View> {
         };
         let end = match (&args.to, args.days) {
             (Some(day), _) => start_of(parse_day(day, &tz)?.tomorrow().map_err(|_| crate::err::Error::usage("bad --to"))?, &tz),
-            (None, days) => start.checked_add(SignedDuration::from_hours(24 * days.unwrap_or(7))).unwrap_or(start),
+            (None, days) => start.checked_add(SignedDuration::from_hours(24 * days.unwrap_or(7).clamp(1, 366))).unwrap_or(start),
         };
         snap.work.iter().filter(|w| course.as_deref().is_none_or(|id| w.course == id)).filter(|w| due_ts(w).is_some_and(|d| d >= start && d < end)).filter(|w| args.all || state(w, now).unfinished()).collect()
     };
@@ -210,13 +213,15 @@ pub fn changes(ctx: &mut Ctx, consumer: &str, peek: bool, course: Option<String>
     ctx.ensure(&sources)?;
     let course = course.as_deref().map(|raw| resolve_course(ctx, raw).map(|c| c.id.clone())).transpose()?;
     let first_run = !ctx.snap.cursors.contains_key(consumer);
-    let changes = ctx.take_changes(consumer, !peek);
+    let (changes, unshown) = ctx.take_changes(consumer, 40, course.as_deref(), !peek);
     let tz = ctx.tz();
     let mut view = View::new("changes");
     fill_meta(&mut view, ctx, &sources);
-    let rows: Vec<Row> = changes.iter().rev().filter(|c| course.as_deref().is_none_or(|id| c.course == id)).map(|c| Row::new().add("ref", c.r#ref.clone()).add("course", course_label(&ctx.snap, &c.course)).add("what", c.what.clone()).add("seen", short_when(Timestamp::from_second(c.at).unwrap_or(now()), &tz))).collect();
-    let more = rows.len().saturating_sub(40);
-    view.table("changes", "CHANGES", rows.into_iter().take(40).collect(), more);
+    let rows: Vec<Row> = changes.iter().map(|c| Row::new().add("ref", c.r#ref.clone()).add("course", course_label(&ctx.snap, &c.course)).add("what", c.what.clone()).add("seen", short_when(Timestamp::from_second(c.at).unwrap_or(now()), &tz))).collect();
+    view.table("changes", "CHANGES (oldest first)", rows, unshown);
+    if unshown > 0 {
+        view.next.push("canvas changes (run again for the rest)".into());
+    }
     if first_run && changes.is_empty() {
         view.warnings.push("Baseline saved now; later calls report what changed since this one.".into());
     }

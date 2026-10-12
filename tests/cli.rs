@@ -53,9 +53,9 @@ fn brief_is_one_call_then_served_locally_and_reports_changes() {
     assert!(changed.stdout.contains("graded 18/20"), "{}", changed.stdout);
     assert!(changed.stdout.contains("announcement: Quiz Friday"), "{}", changed.stdout);
     let again = canvas(&home, &mock.base, &["changes", "--offline"]);
-    assert!(again.stdout.contains("CHANGES (0)"), "brief already marked them seen: {}", again.stdout);
-    let peek = canvas(&home, &mock.base, &["changes", "--consumer", "morning", "--offline", "--peek"]);
-    assert!(peek.stdout.contains("graded 18/20"), "another consumer still sees them: {}", peek.stdout);
+    assert!(again.stdout.contains("CHANGES (oldest first) (0)"), "brief already marked them seen: {}", again.stdout);
+    let offline = canvas(&home, &mock.base, &["show", "a101", "--offline"]);
+    assert_eq!(offline.code, 7, "--offline never calls Canvas: {}", offline.stdout);
 }
 
 #[test]
@@ -147,7 +147,11 @@ fn get_downloads_files_without_printing_signed_links() {
     assert_eq!(std::fs::read_to_string(dest.join("Lab4 template.docx")).unwrap(), "DOCX-BYTES!");
     assert!(!run.stdout.contains("verifier"), "{}", run.stdout);
     let again = canvas(&home, &mock.base, &["get", "f901", "--to", dest.to_str().unwrap()]);
-    assert!(again.stdout.contains("Lab4 template (2).docx"), "never overwrites by default: {}", again.stdout);
+    assert!(again.stdout.contains("Lab4 template (2).docx"), "never overwrites: {}", again.stdout);
+    #[allow(deprecated)]
+    let outside = std::env::home_dir().unwrap();
+    let refused = canvas(&home, &mock.base, &["get", "f901", "--to", outside.to_str().unwrap()]);
+    assert_eq!(refused.code, 7, "downloads stay in the working or temp folder: {}", refused.stdout);
 }
 
 /// `cargo test --release --test cli warm_brief_timing -- --ignored --nocapture`

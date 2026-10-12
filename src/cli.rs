@@ -131,12 +131,9 @@ pub enum Command {
     Get {
         #[arg(required = true)]
         refs: Vec<String>,
-        /// Destination folder (created if missing)
+        /// Destination folder inside the current folder (created if missing); existing files are never replaced
         #[arg(long, default_value = ".")]
         to: std::path::PathBuf,
-        /// Replace existing files instead of adding a numbered copy
-        #[arg(long)]
-        overwrite: bool,
     },
     /// One course: teachers, grade, what is left; --syllabus and --modules on request
     Course {

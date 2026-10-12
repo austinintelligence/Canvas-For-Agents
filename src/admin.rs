@@ -53,6 +53,9 @@ pub fn config_command(command: ConfigCommand, active: &Active) -> Result<String>
 }
 
 pub fn sync(ctx: &mut Ctx, if_stale: Option<String>) -> Result<View> {
+    if ctx.fresh == Freshness::Offline {
+        return Err(Error::usage("`canvas sync` refreshes from Canvas; it cannot run with --offline."));
+    }
     if let Some(age) = if_stale {
         ctx.fresh = Freshness::MaxAge(crate::util::parse_duration(&age).ok_or_else(|| Error::usage("--if-stale takes a duration like 15m"))?);
     } else {

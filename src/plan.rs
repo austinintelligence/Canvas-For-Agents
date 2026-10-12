@@ -64,7 +64,10 @@ fn read_text(text: Option<String>, file: Option<PathBuf>) -> Result<Option<Strin
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)?;
             Some(buffer)
         }
-        (None, Some(path)) => Some(std::fs::read_to_string(&path).map_err(|_| Error::usage(format!("Could not read {}.", path.display())))?),
+        (None, Some(path)) => {
+            let path = crate::config::check_sendable_path(&path)?;
+            Some(std::fs::read_to_string(&path).map_err(|_| Error::usage(format!("Could not read {} as text.", path.display())))?)
+        }
         (None, None) => None,
     };
     let text = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
@@ -243,7 +246,8 @@ pub fn prepare(ctx: &mut Ctx, request: Request) -> Result<View> {
     pairs.push(("expires", Cell::Text(crate::util::short_when(jiff::Timestamp::from_second(plan.expires).unwrap_or(crate::util::now()), &tz))));
     view.fields("preview", "PREVIEW (nothing has changed in Canvas)", pairs);
     if let Some(text) = &plan.payload.text {
-        view.text("text", "TEXT TO SEND", text.clone(), false);
+        pairs_text_note(&mut view, text);
+        view.text("text", "TEXT TO SEND (complete)", crate::redact::scrub_string(text), false);
     }
     if !ctx.active.writes_allowed() {
         view.warnings.push("Canvas writes are OFF for this profile. The user must run `canvas config writes on` in their own terminal before this can be committed.".into());
@@ -253,6 +257,14 @@ pub fn prepare(ctx: &mut Ctx, request: Request) -> Result<View> {
     view.cursor = None;
     view.blocks.push(crate::out::Block::Fields { name: "commit", title: String::new(), pairs: vec![("token", Cell::Text(plan.token.clone())), ("command", Cell::Text(commit))] });
     Ok(view)
+}
+
+fn pairs_text_note(view: &mut View, text: &str) {
+    let redacted = crate::redact::scrub_string(text);
+    if redacted != text {
+        view.warnings.push("The text contains something that looks like a credential or signed link (shown redacted). Remove it before sending.".into());
+    }
+    view.fields("text_info", "", vec![("text_size", Cell::Text(format!("{} words · {} bytes · sha256 {}", text.split_whitespace().count(), text.len(), &sha256_hex(text.as_bytes())[..12])))]);
 }
 
 fn static_key(key: &str) -> &'static str {
@@ -290,6 +302,11 @@ pub fn commit(ctx: &mut Ctx, token: &str, summary: &str) -> Result<View> {
         return Err(Error::new(Code::WritesDisabled, "Canvas writes are OFF for this profile; nothing was changed.").fix("Ask the user to run `canvas config writes on` in their own terminal, then commit again."));
     }
     let _claim = Claim::take(&path)?;
+    // Another process may have committed between our first read and the claim.
+    let (_, fresh) = find_plan(ctx, token)?;
+    if fresh.state != "pending" {
+        return Err(Error::new(Code::PlanInvalid, "This plan was already used by another commit.").fix("Check `canvas history`; never commit it again."));
+    }
     let file_bytes = match &plan.payload.file {
         Some(stamp) => {
             let (now, bytes) = FileStamp::read(Path::new(&stamp.path))?;
@@ -341,9 +358,7 @@ pub fn commit(ctx: &mut Ctx, token: &str, summary: &str) -> Result<View> {
     }
     audit(ctx, &plan, "done", &verified);
     // Refresh soon: the next read should see the change.
-    ctx.snap.sources.remove("work");
-    ctx.snap.sources.remove("planner");
-    let _ = ctx.store.save(&ctx.snap);
+    ctx.invalidate(&["work", "planner"]);
     view.fields("result", "DONE", vec![("action", Cell::Text(plan.summary.clone())), ("verified", Cell::Text(verified))]);
     if let Some(target) = plan.payload.target.as_ref().filter(|_| matches!(plan.op, Op::Submit | Op::Comment)) {
         view.next.push(format!("canvas show a{target}"));

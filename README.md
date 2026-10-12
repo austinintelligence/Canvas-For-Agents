@@ -106,7 +106,7 @@ Coding agents already run shell commands, and a CLI with a short skill costs alm
 
 - **Writes are off until you turn them on.** You run `canvas config writes on` yourself, in your own terminal.
 - **Every change is previewed and approved.** `canvas prepare` changes nothing. The commit line it prints names the action, for example `canvas commit p_… 'submit a5512 file lab4.pdf 412KB'`, so your agent's approval prompt shows exactly what you are approving.
-- **Commits are verified, single use, and never retried.** If Canvas cannot confirm a write, the result says `UNCERTAIN` and the agent must check before doing anything else. Every change is logged in `canvas history`.
+- **Commits are verified, single use, and never retried.** If Canvas cannot confirm a write, the result is `state_uncertain` (exit 9) and the agent must check before doing anything else. Every change is logged in `canvas history`.
 - **Reads never change Canvas.** Nothing is marked read, completed, or viewed by looking at it.
 - **Your token stays private.** It lives in an owner-only file (`0600`) or comes from your password manager (`CANVAS_TOKEN_COMMAND`). It is never in chat, logs, or URLs. Signed links are scrubbed from every result.
 - **Some things are never done.** Nothing is ever deleted, and quizzes and tests are never taken.

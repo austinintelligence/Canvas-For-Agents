@@ -296,7 +296,7 @@ impl Item {
 }
 
 /// `canvas get f9 f10 --to ./bio`: download files, never printing signed links.
-pub fn get(ctx: &mut Ctx, refs: &[String], to: &std::path::Path, overwrite: bool) -> Result<View> {
+pub fn get(ctx: &mut Ctx, refs: &[String], to: &std::path::Path) -> Result<View> {
     let ids: Vec<String> = refs
         .iter()
         .map(|raw| match Ref::parse(raw).or_else(|| Ref::from_url(raw)) {
@@ -307,7 +307,15 @@ pub fn get(ctx: &mut Ctx, refs: &[String], to: &std::path::Path, overwrite: bool
     if ids.len() > 20 {
         return Err(Error::usage("Download at most 20 files per call."));
     }
+    // Downloads land only inside the working folder (or the temp folder), never in ~/.ssh and friends.
     std::fs::create_dir_all(to)?;
+    let target = std::fs::canonicalize(to)?;
+    let allowed = [std::env::current_dir().ok(), Some(std::env::temp_dir())].into_iter().flatten().filter_map(|d| std::fs::canonicalize(d).ok()).any(|root| target.starts_with(&root));
+    let hidden = target.components().any(|c| matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.')));
+    if !allowed || hidden {
+        return Err(Error::new(Code::PermissionDenied, format!("{} is outside the current folder; downloads go only into the working folder.", to.display())).fix("Use a folder inside the current directory, e.g. --to ./canvas-files"));
+    }
+    let to = target.as_path();
     let client = ctx.client()?;
     let mut rows = Vec::new();
     for id in ids {
@@ -317,7 +325,7 @@ pub fn get(ctx: &mut Ctx, refs: &[String], to: &std::path::Path, overwrite: bool
             continue;
         }
         let name = safe_filename(meta.get("display_name").or_else(|| meta.get("filename")).and_then(Value::as_str).unwrap_or("download"));
-        let dest = unique_path(&to.join(&name), overwrite);
+        let dest = unique_path(&to.join(&name));
         let source = meta.get("url").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok()).unwrap_or(client.url(&format!("/api/v1/files/{id}/download"), &[])?);
         let bytes = client.download(&source, &dest)?;
         rows.push(Row::new().add("ref", format!("f{id}")).add("status", format!("{} KB", bytes.div_ceil(1024))).add("path", dest.display().to_string()));
@@ -335,8 +343,8 @@ fn safe_filename(raw: &str) -> String {
     if cleaned.is_empty() { "download".into() } else { cleaned.chars().take(120).collect() }
 }
 
-fn unique_path(path: &std::path::Path, overwrite: bool) -> std::path::PathBuf {
-    if overwrite || !path.exists() {
+fn unique_path(path: &std::path::Path) -> std::path::PathBuf {
+    if !path.exists() {
         return path.to_path_buf();
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
