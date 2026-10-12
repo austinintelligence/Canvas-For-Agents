@@ -894,7 +894,7 @@ impl App {
         // Feedback means instructor comments. Only the planner's per-item flag shows them, and it covers items
         // due in the requested range (scopes.feedback says so). A score alone is listed under graded instead.
         let planner_feedback_ids: Option<std::collections::BTreeSet<String>> = match &planner {
-            Some(Ok(found)) => Some(found.items.iter().filter(|item| item.get("has_feedback").and_then(Value::as_bool) == Some(true)).filter_map(|item| item.get("plannable_id").and_then(id_text)).collect()),
+            Some(Ok(found)) => Some(found.items.iter().filter(|item| is_planner_assignment(item) && item.get("has_feedback").and_then(Value::as_bool) == Some(true)).filter_map(|item| item.get("plannable_id").and_then(id_text)).collect()),
             _ => None,
         };
         if planner_feedback_ids.is_none() {
@@ -1340,7 +1340,8 @@ fn parse_workflow_date(value: &str) -> Result<NaiveDate, AppError> {
 }
 /// A planner entry that is the same assignment as a list item: same Canvas id, or same title and course.
 fn same_work_item(item: &Value, assignments: &[Value]) -> bool {
-    let planner_id = item.get("plannable_id").and_then(id_text);
+    // Canvas ids are per table: only an assignment-type planner entry can share an assignment's id.
+    let planner_id = item.get("plannable_id").filter(|_| is_planner_assignment(item)).and_then(id_text);
     let title = item.get("title").and_then(Value::as_str).unwrap_or("");
     let course = item.get("course").and_then(Value::as_str).unwrap_or("");
     assignments.iter().any(|assignment| (planner_id.is_some() && assignment.get("id").and_then(id_text) == planner_id) || (assignment.get("title").and_then(Value::as_str) == Some(title) && assignment.get("course").and_then(Value::as_str) == Some(course)))
@@ -1348,6 +1349,10 @@ fn same_work_item(item: &Value, assignments: &[Value]) -> bool {
 /// Submitted, graded, pending review, or excused work: nothing left for the student to do.
 fn is_finished_work(item: &Value) -> bool {
     matches!(item.get("status").and_then(Value::as_str), Some("submitted" | "graded" | "pending_review" | "complete")) || item.get("excused").and_then(Value::as_bool) == Some(true)
+}
+/// Planner entries keep Canvas's plannable type in `status`; quizzes are graded assignments too.
+fn is_planner_assignment(item: &Value) -> bool {
+    matches!(item.get("status").and_then(Value::as_str), Some("assignment" | "quiz"))
 }
 /// Canvas ids arrive as strings or numbers; compare them as text.
 fn id_text(value: &Value) -> Option<String> {
@@ -1954,7 +1959,7 @@ pub async fn run() -> Result<(), AppError> {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&result.envelope())?),
         }
         if failed {
-            // Packaging and CI gate on this exit status.
+            // Packaging scripts gate on this exit status.
             std::process::exit(1);
         }
         return Ok(());
@@ -2324,7 +2329,8 @@ mod tests {
         let (from, to) = review_dates_in_timezone(None, Some("2026-10-11"), Some("UTC")).unwrap();
         assert_eq!((from.to_string(), to.to_string()), ("2026-10-05".to_string(), "2026-10-11".to_string()));
         let assignments = [json!({"id":"34","title":"Lab report","course":"Biology","status":"submitted"})];
-        assert!(same_work_item(&json!({"plannable_id":34,"title":"Lab Report (renamed)","course":"Bio"}), &assignments), "matching id is the same work even when titles differ");
+        assert!(same_work_item(&json!({"plannable_id":34,"status":"assignment","title":"Lab Report (renamed)","course":"Bio"}), &assignments), "matching id is the same work even when titles differ");
+        assert!(!same_work_item(&json!({"plannable_id":34,"status":"calendar_event","title":"Field trip","course":"Biology"}), &assignments), "an event that happens to share the id is different work");
         assert!(!same_work_item(&json!({"plannable_id":99,"title":"Field trip","course":"Biology"}), &assignments));
     }
     #[test]

@@ -217,16 +217,34 @@ fn local_backend(tenant: &str) -> Result<Backend, String> {
     // The snapshot key lives in the owner-only config folder, apart from the ciphertext in the data folder.
     let key_dir = crate::config::config_dir().ok_or_else(|| "this computer has no config directory".to_string())?.join("keys");
     let key_path = key_dir.join(format!("{tenant}.key"));
-    let raw_key = match std::fs::read_to_string(&key_path) {
-        Ok(value) => value.trim().to_string(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let value = random_hex_key();
-            write_owner_only(&key_dir, &key_path, &value).map_err(|error| format!("could not save the snapshot key: {error}"))?;
-            value
-        }
-        Err(error) => return Err(format!("could not read the snapshot key: {error}")),
-    };
+    let raw_key = load_or_create_key(&key_dir, &key_path)?;
     Ok(Backend::Local { path: data.join("academic").join(format!("{tenant}.snapshot")), cipher: cipher_from_hex(&raw_key)?, aad: format!("canvas.academic-store.v1:{tenant}") })
+}
+/// Read the snapshot key, creating it if absent. A new key is written to a private temporary file and
+/// linked into place, so a concurrent reader never sees a half-written key, and the first writer wins.
+/// An empty or malformed key (an interrupted earlier run) is replaced instead of breaking every start.
+fn load_or_create_key(dir: &Path, path: &Path) -> Result<String, String> {
+    for _ in 0..3 {
+        match std::fs::read_to_string(path) {
+            Ok(value) if cipher_from_hex(value.trim()).is_ok() => return Ok(value.trim().to_string()),
+            Ok(_) => {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not read the snapshot key: {error}")),
+        }
+        let value = random_hex_key();
+        let temporary = dir.join(format!(".{}.tmp", Uuid::new_v4()));
+        write_owner_only(dir, &temporary, &value).map_err(|error| format!("could not save the snapshot key: {error}"))?;
+        let linked = std::fs::hard_link(&temporary, path);
+        let _ = std::fs::remove_file(&temporary);
+        match linked {
+            Ok(()) => return Ok(value),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("could not save the snapshot key: {error}")),
+        }
+    }
+    Err("could not settle on a snapshot key".to_string())
 }
 fn write_owner_only(dir: &Path, path: &Path, value: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -239,7 +257,9 @@ fn write_owner_only(dir: &Path, path: &Path, value: &str) -> std::io::Result<()>
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(value.as_bytes())
+    let mut file = options.open(path)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()
 }
 fn tenant_key(profile: &ActiveProfile) -> String {
     let mut hasher = Sha256::new();
@@ -320,6 +340,18 @@ async fn restrict_file(path: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshot_keys_survive_races_and_replace_damaged_files() {
+        let dir = crate::test_support::TempDir::new();
+        let keys = dir.path().join("keys");
+        let path = keys.join("t.key");
+        let first = load_or_create_key(&keys, &path).unwrap();
+        assert_eq!(load_or_create_key(&keys, &path).unwrap(), first, "an existing key is reused");
+        std::fs::write(&path, "").unwrap();
+        let replaced = load_or_create_key(&keys, &path).unwrap();
+        assert!(cipher_from_hex(&replaced).is_ok() && replaced != first, "an empty key is regenerated");
+        assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 1, "no temporary files are left behind");
+    }
     fn profile(token: &str) -> ActiveProfile {
         ActiveProfile { name: "test".into(), base_url: "https://school.instructure.com".into(), token: token.into(), user: None, timezone: None }
     }

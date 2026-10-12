@@ -14,7 +14,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/austinintelligence/Canvas-For-Agents/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/austinintelligence/Canvas-For-Agents/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-8CF2C1"></a>
 </p>
 

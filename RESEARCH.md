@@ -39,4 +39,4 @@ These observations drove the semantic read router, separate mutation tools, non-
 - The hybrid Academic Core is a provisional engineering choice, not a benchmark-proven winner. The credential-free evaluator currently disqualifies every candidate under its strict quality gates; it measures deterministic fixture replay, not live Canvas, model selection, latency, load, or user outcomes.
 - Snapshot + semantic diff is the durable default. Stateless live reads remain the privacy/no-store fallback. Full event sourcing and vector retrieval remain rejected until a measured workload proves they pay rent.
 - Vercel/Upstash account approval, ChatGPT workspace permissions, and a registered app ID are external deployment state; they cannot be manufactured in a source archive.
-- Native Windows/Linux builds are configured from the same source; `.github/workflows/ci.yml` tests Linux, macOS, and Windows. Treat a platform as proven only after that workflow passes on it.
+- Native Windows/Linux builds are configured from the same source; there is no hosted CI, so treat a platform as proven only after the test suite has passed on that platform.

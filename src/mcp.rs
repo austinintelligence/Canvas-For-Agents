@@ -80,7 +80,7 @@ pub(crate) async fn call_school(app: App, mut input: SchoolInput) -> Result<crat
             let mode = input.mode.as_deref().unwrap_or("today").trim().to_ascii_lowercase();
             match mode.as_str() {
                 // A range or a search term is served by the review and the filtered agenda; plain today stays a day view.
-                "today" if input.to.is_some() && input.to != input.from => app.review(ReviewInput { from: input.from, to: input.to, within: course, include_calendar: true, limit: input.limit, unfinished_only: false }).await,
+                "today" if input.from.is_some() && input.to.is_some() && input.to != input.from => app.review(ReviewInput { from: input.from, to: input.to, within: course, include_calendar: true, limit: input.limit, unfinished_only: false }).await,
                 "today" => app.agenda(AgendaInput { date: input.from, within: course, include_completed: false, include_calendar: true, limit: input.limit, query: nonempty(query) }).await,
                 "new" => {
                     let from = input.from.or_else(|| Some(app.profile_date_days_ago(7)));

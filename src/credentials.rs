@@ -41,7 +41,7 @@ pub fn read(profile: &str) -> Result<Option<String>, AppError> {
 
 pub fn write(profile: &str, token: &str) -> Result<(), AppError> {
     let path = path().ok_or_else(|| AppError::Config("This computer does not provide a config folder.".to_string()))?;
-    let mut file = read_file(&path)?;
+    let mut file = read_or_set_aside(&path)?;
     file.tokens.insert(profile.to_string(), token.to_string());
     write_file(&path, &file)
 }
@@ -50,7 +50,7 @@ pub fn remove(profile: &str) -> Result<(), AppError> {
     let Some(path) = path() else {
         return Ok(());
     };
-    let mut file = read_file(&path)?;
+    let mut file = read_or_set_aside(&path)?;
     if file.tokens.remove(profile).is_some() {
         write_file(&path, &file)?;
     }
@@ -65,6 +65,17 @@ pub fn source(profile: &str) -> &'static str {
     match path().map(|path| read_file(&path).map(|file| file.tokens.contains_key(profile))) {
         Some(Ok(true)) => "credentials file",
         _ => "missing",
+    }
+}
+
+/// For writes: a damaged file must not block setup or logout. Keep it as `.bak` and start fresh.
+fn read_or_set_aside(path: &Path) -> Result<CredentialFile, AppError> {
+    match read_file(path) {
+        Err(AppError::Setup(_)) => {
+            let _ = fs::rename(path, path.with_extension("json.bak"));
+            Ok(CredentialFile::default())
+        }
+        other => other,
     }
 }
 
@@ -105,22 +116,59 @@ fn write_file(path: &Path, file: &CredentialFile) -> Result<(), AppError> {
     Ok(())
 }
 
+/// How long a password manager may take to print the token before it is treated as stuck.
+const TOKEN_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn run_token_command(command: &str, profile: &str) -> Result<String, AppError> {
+    run_token_command_with_timeout(command, profile, TOKEN_COMMAND_TIMEOUT)
+}
+
+fn run_token_command_with_timeout(command: &str, profile: &str, timeout: std::time::Duration) -> Result<String, AppError> {
+    use std::io::Read;
+    use std::process::Stdio;
     #[cfg(windows)]
-    let output = Command::new("cmd").args(["/C", command]).env("CANVAS_PROFILE_NAME", profile).output();
+    let mut process = {
+        use std::os::windows::process::CommandExt;
+        // raw_arg: cmd.exe does not understand Rust's \" escaping, so pass the command line verbatim.
+        let mut process = Command::new("cmd");
+        process.arg("/C").raw_arg(command);
+        process
+    };
     #[cfg(not(windows))]
-    let output = Command::new("sh").args(["-c", command]).env("CANVAS_PROFILE_NAME", profile).output();
-    let output = output.map_err(|error| AppError::Setup(format!("CANVAS_TOKEN_COMMAND could not start: {error}")))?;
-    if !output.status.success() {
-        // stderr is not echoed: a secret manager may print sensitive context there.
-        return Err(AppError::Setup(format!("CANVAS_TOKEN_COMMAND failed with {}.", output.status)));
+    let mut process = {
+        let mut process = Command::new("sh");
+        process.args(["-c", command]);
+        process
+    };
+    // No stdin: a command that prompts fails fast instead of waiting on the MCP stdio stream.
+    let mut child = process.env("CANVAS_PROFILE_NAME", profile).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|error| AppError::Setup(format!("CANVAS_TOKEN_COMMAND could not start: {error}")))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| AppError::Setup("CANVAS_TOKEN_COMMAND output was unavailable.".to_string()))?;
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        output
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AppError::Setup(format!("CANVAS_TOKEN_COMMAND did not finish within {} seconds. Unlock your password manager or check the command.", timeout.as_secs())));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(error) => return Err(AppError::Setup(format!("CANVAS_TOKEN_COMMAND could not be waited on: {error}"))),
+        }
+    };
+    let output = reader.join().unwrap_or_default();
+    if !status.success() {
+        // stderr is not captured: a secret manager may print sensitive context there.
+        return Err(AppError::Setup(format!("CANVAS_TOKEN_COMMAND failed with {status}.")));
     }
-    let token = String::from_utf8(output.stdout).map_err(|_| AppError::Setup("CANVAS_TOKEN_COMMAND printed something that is not text.".to_string()))?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Err(AppError::Setup("CANVAS_TOKEN_COMMAND printed nothing.".to_string()));
-    }
-    Ok(token)
+    let text = String::from_utf8(output).map_err(|_| AppError::Setup("CANVAS_TOKEN_COMMAND printed something that is not text.".to_string()))?;
+    // Password managers may print more than the secret; the token is the first non-empty line.
+    text.lines().map(str::trim).find(|line| !line.is_empty()).map(ToOwned::to_owned).ok_or_else(|| AppError::Setup("CANVAS_TOKEN_COMMAND printed nothing.".to_string()))
 }
 
 #[allow(unused_variables)]
@@ -174,5 +222,19 @@ mod tests {
         let error = run_token_command("echo leaked-secret >&2; exit 3", "default").unwrap_err().to_string();
         assert!(!error.contains("leaked-secret"), "{error}");
         assert!(run_token_command("true", "default").is_err(), "empty output is an error");
+        assert_eq!(run_token_command("printf '\\n  tok-1  \\nextra line\\n'", "default").unwrap(), "tok-1", "first non-empty line only");
+        let started = std::time::Instant::now();
+        let stuck = run_token_command_with_timeout("sleep 5", "default", std::time::Duration::from_millis(200)).unwrap_err().to_string();
+        assert!(stuck.contains("did not finish") && started.elapsed() < std::time::Duration::from_secs(3), "{stuck}");
+    }
+
+    #[test]
+    fn a_damaged_credentials_file_does_not_block_setup() {
+        let dir = TempDir::new();
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, "not json").unwrap();
+        assert!(read_file(&path).is_err());
+        assert!(read_or_set_aside(&path).unwrap().tokens.is_empty());
+        assert!(path.with_extension("json.bak").exists(), "the damaged file is kept for inspection");
     }
 }

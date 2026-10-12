@@ -14,7 +14,7 @@ cargo run --quiet -- maintain --root .                # manifests, skills, no cr
 claude plugin validate .                              # Claude Code plugin + marketplace manifests
 ```
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy, `maintain`, tests on Linux/macOS/Windows, and an MSRV (1.88) check. Run the first four locally before committing.
+There is no hosted CI. Run all of the commands above before every commit and pull request; `scripts/package.sh` repeats them on a clean staged copy.
 
 Tests never touch a real Canvas account. Use `src/test_support.rs`: `mock_canvas(|method, path, body| MockResponse::json(200, "..."))` serves a stateful fake Canvas on 127.0.0.1, and `TempDir` gives a self-deleting plan directory. `src/app.rs` tests show a full prepare → commit flow against it.
 
