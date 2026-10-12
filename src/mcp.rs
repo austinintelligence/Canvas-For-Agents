@@ -189,7 +189,7 @@ pub(crate) fn tool_result(tool: &str, arguments: &Value, value: Result<crate::mo
             result
         }
         Err(error) => {
-            let mut result = CallToolResult::error(vec![ContentBlock::text(error.to_string())]);
+            let mut result = CallToolResult::error(vec![ContentBlock::text(crate::render::scrub_string(&error.to_string()))]);
             result.structured_content = Some(error_envelope(tool, arguments, &error));
             result
         }
@@ -208,10 +208,11 @@ pub(crate) fn timeout_result(tool: &str) -> CallToolResult {
     result
 }
 fn classified_envelope(message: String, classified: ClassifiedError, report: Option<Value>) -> Value {
-    let info = ErrorInfo { code: classified.code, retryable: classified.retryable, message };
+    // Error paths cross the same redaction and size boundary as successful results.
+    let info = ErrorInfo { code: classified.code, retryable: classified.retryable, message: crate::render::scrub_string(&message) };
     let mut envelope = OperationEnvelope::error(classified.status, info, classified.scope, classified.next_action);
     if let Some(report) = report {
-        envelope.data = report;
+        envelope.data = crate::model::bound_agent_data(report).0;
     }
     envelope_value(envelope)
 }
@@ -507,6 +508,15 @@ mod tests {
         assert_eq!(envelope["error"]["code"], "timeout");
         assert_eq!(envelope["error"]["retryable"], false);
         assert_eq!(envelope["next_action"]["tool"], "school");
+    }
+    #[test]
+    fn commit_failure_reports_are_redacted_like_successes() {
+        let report = json!({"completed":[{"target":"course:1/assignment:2","readback":{"url":"https://files.test/f?verifier=secret","login_id":"s1"}}],"failed":{"reason":"see https://files.test/f?verifier=secret"}});
+        let error = AppError::CommitIncomplete { message: "upload failed at https://files.test/f?verifier=secret".into(), uncertain: true, report };
+        let envelope = error_envelope("school_commit", &json!({}), &error);
+        let text = envelope.to_string();
+        assert!(!text.contains("verifier=secret") && !text.contains("\"login_id\""), "{text}");
+        assert_eq!(envelope["error"]["code"], "state_uncertain");
     }
     #[test]
     fn error_envelope_serializes_error_block_and_next_action() {

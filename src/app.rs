@@ -730,7 +730,7 @@ impl App {
         if !verification.verified {
             return Err(StepFailure { error: AppError::StateUncertain(verification.scope), write: WriteState::Uncertain });
         }
-        Ok(json!({"target": action.target.key(), "op": action.input.op, "status": "done", "result": render::normalize_value(value), "readback": readback, "verified": true, "verification_scope": verification.scope}))
+        Ok(json!({"target": action.target.key(), "op": action.input.op, "status": "done", "result": render::normalize_value(value), "readback": render::normalize_value(readback), "verified": true, "verification_scope": verification.scope}))
     }
     /// Persist the honest plan state after a failed step and describe exactly what landed.
     async fn finish_incomplete(&self, record: &mut PlanRecord, completed: Vec<Value>, index: usize, failure: StepFailure) -> AppError {
@@ -815,6 +815,9 @@ impl App {
         let source = source?;
         let mut warnings = source.warnings;
         let mut assignments = source.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)) == Some(date)).collect::<Vec<_>>();
+        // The planner repeats assignments; dedupe against the full day list so completed work hidden
+        // below cannot come back as a calendar entry.
+        let represented = assignments.clone();
         let mut completed_hidden = 0_usize;
         if !input.include_completed {
             assignments.retain(|item| {
@@ -840,7 +843,7 @@ impl App {
                     if found.capped {
                         warnings.push(format!("planner: truncated at {} items; narrow the date or course scope", ACTIVITY_LIMIT));
                     }
-                    calendar = found.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)) == Some(date)).filter(|item| !same_work_item(item, &assignments)).take(limit).collect();
+                    calendar = found.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)) == Some(date)).filter(|item| !same_work_item(item, &represented)).take(limit).collect();
                 }
                 Err(error) if is_optional_read_error(&error) => {
                     warnings.push(format!("calendar: could not be read ({error})"));
@@ -925,7 +928,7 @@ impl App {
                     if found.capped {
                         warnings.push(format!("planner: truncated at {} items; narrow the date or course scope", ACTIVITY_LIMIT));
                     }
-                    calendar = found.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date >= from && date <= to)).take(limit).collect();
+                    calendar = found.items.into_iter().filter(|item| item.get("due").and_then(Value::as_str).and_then(|value| canvas::local_date_in_timezone(value, timezone)).is_some_and(|date| date >= from && date <= to)).filter(|item| !same_work_item(item, &assignments)).take(limit).collect();
                 }
                 Err(error) if is_optional_read_error(&error) => {
                     warnings.push(format!("calendar: could not be read ({error})"));
@@ -1320,8 +1323,13 @@ fn review_dates_in_timezone(from: Option<&str>, to: Option<&str>, timezone: Opti
     let default_to = default_from + ChronoDuration::days(6);
     let parsed_from = from.map(parse_workflow_date).transpose()?;
     let parsed_to = to.map(parse_workflow_date).transpose()?;
-    let from = parsed_from.unwrap_or_else(|| parsed_to.unwrap_or(default_from));
-    let to = parsed_to.unwrap_or_else(|| if parsed_from.is_some() { from } else { default_to });
+    // One bound alone means the seven days starting (from) or ending (to) there, not a single day.
+    let (from, to) = match (parsed_from, parsed_to) {
+        (Some(from), Some(to)) => (from, to),
+        (Some(from), None) => (from, from + ChronoDuration::days(6)),
+        (None, Some(to)) => (to - ChronoDuration::days(6), to),
+        (None, None) => (default_from, default_to),
+    };
     if from > to {
         return Err(AppError::InvalidInput("the review start date cannot be after the end date".to_string()));
     }
@@ -1330,10 +1338,12 @@ fn review_dates_in_timezone(from: Option<&str>, to: Option<&str>, timezone: Opti
 fn parse_workflow_date(value: &str) -> Result<NaiveDate, AppError> {
     NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").map_err(|_| AppError::InvalidInput("dates use YYYY-MM-DD".to_string()))
 }
+/// A planner entry that is the same assignment as a list item: same Canvas id, or same title and course.
 fn same_work_item(item: &Value, assignments: &[Value]) -> bool {
+    let planner_id = item.get("plannable_id").and_then(id_text);
     let title = item.get("title").and_then(Value::as_str).unwrap_or("");
     let course = item.get("course").and_then(Value::as_str).unwrap_or("");
-    assignments.iter().any(|assignment| assignment.get("title").and_then(Value::as_str) == Some(title) && assignment.get("course").and_then(Value::as_str) == Some(course))
+    assignments.iter().any(|assignment| (planner_id.is_some() && assignment.get("id").and_then(id_text) == planner_id) || (assignment.get("title").and_then(Value::as_str) == Some(title) && assignment.get("course").and_then(Value::as_str) == Some(course)))
 }
 /// Submitted, graded, pending review, or excused work: nothing left for the student to do.
 fn is_finished_work(item: &Value) -> bool {
@@ -2301,6 +2311,16 @@ mod tests {
         let action = ActionInput { op: "submit".into(), target: "assignment:2".into(), text: Some("response".into()), file: None, url: None, recipients: Vec::new(), set: BTreeMap::new() };
         let postcondition = verify_postcondition(&action, &json!({"id":"receipt"}), &json!({"submission":{"id":"50","attempt":1,"workflow_state":"submitted"}}));
         assert!(postcondition.verified);
+    }
+    #[test]
+    fn one_date_bound_means_a_week_and_planner_entries_dedupe_by_id() {
+        let (from, to) = review_dates_in_timezone(Some("2026-10-05"), None, Some("UTC")).unwrap();
+        assert_eq!((from.to_string(), to.to_string()), ("2026-10-05".to_string(), "2026-10-11".to_string()));
+        let (from, to) = review_dates_in_timezone(None, Some("2026-10-11"), Some("UTC")).unwrap();
+        assert_eq!((from.to_string(), to.to_string()), ("2026-10-05".to_string(), "2026-10-11".to_string()));
+        let assignments = [json!({"id":"34","title":"Lab report","course":"Biology","status":"submitted"})];
+        assert!(same_work_item(&json!({"plannable_id":34,"title":"Lab Report (renamed)","course":"Bio"}), &assignments), "matching id is the same work even when titles differ");
+        assert!(!same_work_item(&json!({"plannable_id":99,"title":"Field trip","course":"Biology"}), &assignments));
     }
     #[test]
     fn unfinished_excludes_submitted_graded_pending_and_excused_work() {

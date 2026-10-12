@@ -287,7 +287,7 @@ pub fn agenda_results(date: chrono::NaiveDate, data: &Value) -> String {
 }
 pub fn review_results(from: chrono::NaiveDate, to: chrono::NaiveDate, data: &Value) -> String {
     let mut output = format!("Canvas review — {from} through {to}");
-    for (key, label) in [("due", "Due in this range"), ("missing", "Missing work"), ("overdue", "Overdue work"), ("feedback", "Grades and feedback"), ("calendar", "Calendar and reminders")] {
+    for (key, label) in [("due", "Due in this range"), ("missing", "Missing work (any date)"), ("overdue", "Overdue work (any date)"), ("feedback", "Instructor feedback"), ("graded", "Graded"), ("calendar", "Calendar and reminders")] {
         let values = data.get("sections").and_then(|sections| sections.get(key)).and_then(Value::as_array).map_or(&[][..], |values| values.as_slice());
         if values.is_empty() {
             continue;
@@ -663,6 +663,8 @@ fn is_sensitive_key(key: &str) -> bool {
         || key.contains("cookie")
         || key.contains("preview_url")
         || key == "blob"
+        // Institutional login and SIS identifiers are not needed by an agent (SPEC: minimize identifiers).
+        || matches!(key.as_str(), "login_id" | "sis_user_id" | "sis_login_id" | "integration_id" | "lti_user_id")
         || matches!(compact.as_str(), "accesstoken" | "refreshtoken" | "clientsecret" | "apikey")
 }
 /// Remove secrets and invisible-text tricks from one string. A lone URL or path is judged
@@ -682,7 +684,7 @@ pub(crate) fn scrub_string(value: &str) -> String {
         {
             return format!("{}{}{}", &value[..start], marker, &value[end..]);
         }
-        return scrub_url_token(&value).unwrap_or(value);
+        return scrub_url_token(&value).or_else(|| has_credential_param(&lower).then(|| "[credential-bearing text removed]".to_string())).unwrap_or(value);
     }
     let mut output = String::with_capacity(value.len());
     let mut previous_word = String::new();
@@ -705,7 +707,8 @@ pub(crate) fn scrub_string(value: &str) -> String {
         let replacement = if core_lower.contains("/feeds/calendars/") {
             Some("[private calendar feed removed]".to_string())
         } else if core_lower.contains("://") || (core.starts_with('/') && core.contains('?')) {
-            scrub_url_token(core)
+            // A link that does not parse still gets the credential-parameter check.
+            scrub_url_token(core).or_else(|| has_credential_param(&core_lower).then(|| "[credential-bearing text removed]".to_string()))
         } else if looks_like_canvas_token(core) {
             Some("[Canvas token removed]".to_string())
         } else if previous_word.eq_ignore_ascii_case("bearer") && core.len() >= 16 {
@@ -901,6 +904,12 @@ mod tests {
         assert_eq!(plain_text(html), "Read chapter 3.\n\n- Answer x2\n- Cite one source\n\nDue Friday\nat noon");
         let rich = normalize_value(serde_json::json!({"description": "<p>See <a href=\"https://x.test/f?verifier=s\">https://x.test/f?verifier=s</a></p>"}));
         assert!(!rich.to_string().contains("verifier=s"), "rich-text fields are scrubbed after HTML conversion: {rich}");
+    }
+    #[test]
+    fn unparseable_links_and_institutional_ids_are_still_scrubbed() {
+        assert_eq!(scrub_string("https://[bad-host/a?verifier=s123"), "[credential-bearing text removed]");
+        let user = normalize_value(serde_json::json!({"name":"Student","login_id":"s123456","sis_user_id":"900123","integration_id":"x","sis_course_id":"BIO-101"}));
+        assert_eq!(user, serde_json::json!({"name":"Student","sis_course_id":"BIO-101"}), "login and SIS user ids are dropped; course SIS id stays");
     }
     #[test]
     fn signed_urls_are_removed_even_inside_markup() {

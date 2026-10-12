@@ -345,6 +345,8 @@ impl OperationEnvelope {
 impl OperationResult {
     pub fn into_text_envelope(self) -> (String, OperationEnvelope) {
         let OperationResult { mut text, data, artifacts, mut warnings, next_action } = self;
+        // Scrub line by line: one line with a credential must not blank the whole answer.
+        text = text.lines().map(crate::render::scrub_string).collect::<Vec<_>>().join("\n");
         if text.chars().count() > MAX_AGENT_TEXT_CHARS {
             text = text.chars().take(MAX_AGENT_TEXT_CHARS).collect();
             text.push_str("\n[truncated: narrow the request or save the material]");
@@ -354,16 +356,8 @@ impl OperationResult {
         (text, envelope)
     }
     pub fn envelope(self) -> OperationEnvelope {
-        let mut data = crate::render::normalize_value(self.data);
+        let (data, output_truncated) = bound_agent_data(self.data);
         let mut warning_messages = self.warnings;
-        let mut output_truncated = coarse_bound(&mut data);
-        while serialized_len(&data) > MAX_AGENT_DATA_BYTES {
-            if !shrink_largest(&mut data) {
-                data = serde_json::json!({"truncated":true});
-                break;
-            }
-            output_truncated = true;
-        }
         if output_truncated {
             warning_messages.push(format!("Agent output was truncated to the {} byte structured-data budget; narrow the scope or save the material.", MAX_AGENT_DATA_BYTES));
         }
@@ -380,7 +374,7 @@ impl OperationResult {
                 }
                 .to_string(),
                 scope: "canvas".to_string(),
-                impact: crate::render::compact_text(message, 512),
+                impact: crate::render::compact_text(&crate::render::scrub_string(message), 512),
                 recovery: "Retry with a narrower scope or inspect the named source.".to_string(),
             })
             .collect();
@@ -404,6 +398,19 @@ impl OperationResult {
     }
 }
 const MAX_AGENT_DATA_BYTES: usize = 256 * 1024;
+/// The one boundary every agent-bound payload crosses: redaction, then the structured-data budget.
+/// Returns the bounded value and whether anything was cut.
+pub(crate) fn bound_agent_data(value: Value) -> (Value, bool) {
+    let mut data = crate::render::normalize_value(value);
+    let mut truncated = coarse_bound(&mut data);
+    while serialized_len(&data) > MAX_AGENT_DATA_BYTES {
+        if !shrink_largest(&mut data) {
+            return (serde_json::json!({"truncated":true}), true);
+        }
+        truncated = true;
+    }
+    (data, truncated)
+}
 const MAX_AGENT_TEXT_CHARS: usize = 32 * 1024;
 const MAX_AGENT_STRING_CHARS: usize = 64 * 1024;
 const MAX_AGENT_ARRAY_ITEMS: usize = 200;
