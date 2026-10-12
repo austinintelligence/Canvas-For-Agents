@@ -1,10 +1,7 @@
 ---
-description: Canvas briefing (due soon, missing, new grades and changes, announcements)
+description: Canvas briefing
 allowed-tools: Bash(canvas brief *)
 ---
-
-Here is the student's current Canvas briefing:
-
 !`canvas brief --budget 6000 || true`
 
-Summarize it for the student in a few short lines. Lead with anything due in the next 48 hours, then missing work, then new grades or feedback. If the first line says PARTIAL or shows an ERROR, say what is missing and how to fix it. Offer one concrete next step, such as opening the most urgent assignment with `canvas show <ref> --full`.
+Summarize for the student in a few lines: due in 48h, then missing, then new grades/feedback. If line 1 says PARTIAL or ERROR, say what's missing and the fix. Offer one next step (e.g. `canvas show <ref> --full`).

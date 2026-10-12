@@ -1,42 +1,18 @@
 #!/bin/sh
-# Read-only benchmarks. Startup always; live Canvas timings only when a profile is set up.
-# Never writes to Canvas. Usage: scripts/bench.sh [path/to/canvas]
+# Read-only benchmarks: startup; live brief/due/grades when a profile exists. Never writes Canvas.
 set -eu
-bin=${1:-target/release/canvas}
-[ -x "$bin" ] || { cargo build --release --locked --quiet; bin=target/release/canvas; }
-
-python3 -I - "$bin" <<'PY'
-import os, subprocess, sys, statistics, tempfile, time
-bin = sys.argv[1]
-
-def timed(args, env=None, n=1):
-    times, out, err = [], b"", b""
+b=${1:-target/release/canvas}; [ -x "$b" ] || { cargo build --release --locked -q; b=target/release/canvas; }
+python3 -I - "$b" <<'PY'
+import os,subprocess as sp,sys,statistics as st,tempfile,time
+b=sys.argv[1]
+def t(a,e=None,n=1):
+    r=[]
     for _ in range(n):
-        t = time.perf_counter()
-        p = subprocess.run([bin] + args, capture_output=True, env=env)
-        times.append((time.perf_counter() - t) * 1000)
-        out, err = p.stdout, p.stderr
-    return statistics.median(times), out, err, p.returncode
-
-med, *_ = timed(["--version"], n=40)
-print(f"startup  --version            {med:7.1f} ms  (binary {os.path.getsize(bin)/1e6:.2f} MB)")
-
-status = subprocess.run([bin, "auth", "status"], capture_output=True, text=True).stdout
-if "Token: missing" in status or "not set up" in status:
-    print("live     skipped: run `canvas auth setup` first")
-    sys.exit(0)
-
-env = dict(os.environ, CANVAS_TRACE="1")
-cold_state = tempfile.mkdtemp(prefix="canvas-bench-")
-cold_env = dict(env, XDG_STATE_HOME=cold_state)
-for label, args, e in [
-    ("cold     brief (empty cache)", ["brief", "--peek"], cold_env),
-    ("warm     brief (fresh cache)", ["brief", "--peek"], cold_env),
-    ("refresh  brief --fresh      ", ["brief", "--peek", "--fresh"], cold_env),
-    ("warm     due --days 14      ", ["due", "--days", "14"], cold_env),
-    ("warm     grades             ", ["grades"], cold_env),
-]:
-    ms, out, err, rc = timed(args, e)
-    requests = err.decode().count("canvas: ")
-    print(f"{label} {ms:7.1f} ms  {requests:2d} requests  {len(out):6d} B out  exit {rc}")
+        s=time.perf_counter();p=sp.run([b]+a,capture_output=True,env=e);r.append((time.perf_counter()-s)*1000)
+    return st.median(r),p
+m,_=t(["--version"],n=40);print(f"startup  --version   {m:8.1f} ms  (binary {os.path.getsize(b)/1e6:.2f} MB)")
+if "missing" in sp.run([b,"auth","status"],capture_output=True,text=True).stdout or "Not set up" in sp.run([b,"auth","status"],capture_output=True,text=True).stdout:sys.exit(print("live     skipped: run `canvas auth setup`"))
+e=dict(os.environ,CANVAS_TRACE="1",XDG_STATE_HOME=tempfile.mkdtemp())
+for l,a in[("cold     brief",["brief","--peek"]),("warm     brief",["brief","--peek"]),("refresh  brief",["brief","--peek","--fresh"]),("warm     due",["due","--days","14"]),("warm     grades",["grades"])]:
+    m,p=t(a,e);print(f"{l:<16}{m:9.1f} ms  {p.stderr.decode().count('canvas: '):2d} requests  {len(p.stdout):6d} B  exit {p.returncode}")
 PY

@@ -1,20 +1,10 @@
-# Drafting assignment work
+# Drafting
+Start from one `canvas show a123 --full` (instructions, rubric, feedback, file types, attempts, links). It is context, not permission.
+1. Get linked files with `canvas get f… --to <dir>`; read them yourself.
+2. Map every prompt, rubric criterion, source rule, length and format limit.
+3. Draft once in the student's own voice (from their writing, else plain and grade-appropriate). Never imitate a teacher's or classmate's work.
+4. Never overwrite a template; save under a new name.
+5. Check every requirement, claim, citation, filename, format; render when layout matters.
+6. Return `DRAFT READY`, `NEEDS INPUT` (name it), or `BLOCKED`. A draft isn't a submission.
 
-Start from one `canvas show a123 --full`. It returns the instructions, rubric, feedback, accepted file types, attempts left, and linked files. The packet is context, not permission to change Canvas.
-
-## One pass
-
-```text
-show --full → get linked files → map every requirement → draft once → check → hand off
-```
-
-1. **Get the files.** Download linked Canvas files with `canvas get` when available. Otherwise use `canvas show f…` and ask the user to open the file. Read PDFs and documents with your own tools.
-2. **Map every requirement.** Cover each prompt, rubric criterion, source rule, length limit, and format requirement.
-3. **Draft once.** Write in the student's own voice. Infer it from writing the student shared, or use plain, clear, grade-appropriate prose. Never imitate a teacher's or a classmate's work.
-4. **Keep originals.** Never overwrite a teacher template. Save the draft under a new file name.
-5. **Check before handing off.** Check every requirement, claim, citation, file name, and accepted format. Render pages or slides when layout matters.
-6. **Report the status.** Return one of `DRAFT READY`, `NEEDS INPUT` (name what is missing), or `BLOCKED`. A draft is not a submission.
-
-Quizzes, tests, and proctored or locked assessments get explanation and study help only. Submitting is a separate, user-approved step (see [writes.md](writes.md)).
-
-Scheduled or background runs may list upcoming work and blockers. They must not draft graded work or submit anything without an interactive request.
+Quizzes/tests/proctored or locked work: explanation and study help only. Submitting is a separate approved step ([writes.md](writes.md)). Scheduled runs may list work/blockers but never draft graded work or submit.
