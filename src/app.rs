@@ -2019,7 +2019,12 @@ async fn run_auth(command: AuthCommand) -> Result<(), AppError> {
                 println!("Canvas sign-in is not set up.");
                 return Ok(());
             };
-            println!("Profile: {}\nCanvas: {}\nUser: {}", active.name, active.base_url, active.user.as_deref().unwrap_or("saved"));
+            let token = if std::env::var("CANVAS_ACCESS_TOKEN").is_ok_and(|value| !value.trim().is_empty()) { "CANVAS_ACCESS_TOKEN" } else { crate::credentials::source(&active.name) };
+            let file = crate::credentials::path().map_or_else(|| "unavailable".to_string(), |path| path.display().to_string());
+            println!("Profile: {}\nCanvas: {}\nUser: {}\nToken: {token}\nCredentials file: {file}", active.name, active.base_url, active.user.as_deref().unwrap_or("saved"));
+            if token == "missing" {
+                println!("No token is saved for this profile. Run canvas auth setup.");
+            }
         }
         AuthCommand::List => {
             let profiles = config::profiles()?;

@@ -44,6 +44,26 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --features hosted
 
+  linux-install:
+    name: Linux install smoke test (no keyring, no desktop session)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install with the documented script
+        run: CANVAS_INSTALL_ROOT="$RUNNER_TEMP/canvas" scripts/install-local.sh
+      - name: Credentials work headless
+        env:
+          CANVAS_HOME: ${{ runner.temp }}/canvas-home
+        run: |
+          bin="$RUNNER_TEMP/canvas/bin/canvas"
+          "$bin" --version
+          "$bin" auth status | tee status.txt
+          grep -q "not set up" status.txt
+          ldd "$bin" | tee ldd.txt
+          ! grep -Ei "dbus|secret" ldd.txt
+
   msrv:
     name: Minimum supported Rust (1.88)
     runs-on: ubuntu-latest

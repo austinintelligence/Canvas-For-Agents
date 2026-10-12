@@ -1,13 +1,28 @@
 # Troubleshooting
 
-## The keychain asks for my password
+## Where is my token?
 
-macOS asks because the approval is tied to the code signature of the program requesting your token. Two things help:
+`canvas auth status` shows the profile, the Canvas address, where the token comes from (`credentials file`, `CANVAS_TOKEN_COMMAND`, `CANVAS_ACCESS_TOKEN`, or `missing`), and the credentials file path. The default file is `~/.config/canvas-for-agents/credentials.json` with `0600` permissions. Nothing uses an OS keychain, so there are no password popups.
 
-- Choose **Always Allow** the first time it asks. This is only needed once per signature.
-- Reinstall with a stable identity: `CANVAS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/install-local.sh`. Ad-hoc signatures change with every build, so approval does not carry over.
+Upgrading from a version that used the macOS Keychain or another OS keyring: your profiles and course nicknames are copied over automatically, but the token is not, because reading it would trigger the prompt. Run `canvas auth setup` once. You can then delete the old "canvas-lms-for-agents" item from Keychain Access.
 
-The MCP server asks at most once a minute when it is not connected, so a missing token does not produce a prompt per call.
+## Using a password manager
+
+Set `CANVAS_TOKEN_COMMAND` to a command that prints the token, and Canvas for Agents never stores it:
+
+```bash
+export CANVAS_TOKEN_COMMAND='pass show canvas/token'                 # pass
+export CANVAS_TOKEN_COMMAND='secret-tool lookup service canvas'      # GNOME Keyring / KWallet via libsecret
+export CANVAS_TOKEN_COMMAND='op read op://Personal/Canvas/token'     # 1Password CLI
+```
+
+The profile name is passed in `CANVAS_PROFILE_NAME`. Put the variable where your agent host can see it, for example in the MCP server's `env` block.
+
+## Headless Linux, SSH, and containers
+
+- `canvas auth setup --no-open` prints the local link instead of opening a browser. From your laptop, forward the port (`ssh -L <port>:127.0.0.1:<port> server`) and open the link there.
+- `canvas auth login --url https://school.instructure.com` asks for the token in the terminal instead.
+- `CANVAS_HOME=/path/to/folder` keeps config, data, and state in one place, which is useful for containers and tests.
 
 ## `auth_required` or `setup_required`
 

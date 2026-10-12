@@ -13,14 +13,11 @@ This takes about ten minutes. You will install the `canvas` command, connect you
 From a checkout of this repository:
 
 ```bash
-# macOS: sign with your Apple Development identity so Keychain stops asking after reinstalls
-CANVAS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/install-local.sh
-
-# Linux, Windows (PowerShell), or macOS without a signing identity
-scripts/install-local.sh
+scripts/install-local.sh            # Linux and macOS: installs canvas into ~/.local/bin
+cargo install --path . --locked     # Windows, or any machine with cargo
 ```
 
-Find your identity with `security find-identity -v -p codesigning` on macOS. The script installs `canvas` into `~/.local/bin` (Windows: `%USERPROFILE%\.local\bin`). Make sure that folder is on your `PATH`.
+Make sure the install folder is on your `PATH`. The script tells you if it is not.
 
 ## 2. Connect
 
@@ -28,7 +25,7 @@ Find your identity with `security find-identity -v -p codesigning` on macOS. The
 canvas auth setup
 ```
 
-A page opens on your own computer. Enter your Canvas address and token there, not in a terminal or chat. The token goes straight into your OS credential store.
+A page opens on your own computer. Enter your Canvas address and token there, not in a terminal or chat. The token is saved to `~/.config/canvas-for-agents/credentials.json`, readable only by you. No keychain or password popup is involved. On a headless machine use `canvas auth setup --no-open` (open the printed link through an SSH tunnel) or `canvas auth login --url <address>`.
 
 Check the connection:
 

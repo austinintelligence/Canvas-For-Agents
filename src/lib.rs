@@ -7,6 +7,7 @@ pub mod browser;
 pub mod canvas;
 pub mod config;
 pub mod context;
+pub mod credentials;
 #[cfg(feature = "eval")]
 pub mod eval;
 pub mod hosted_auth;

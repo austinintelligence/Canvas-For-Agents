@@ -12,7 +12,7 @@ Guide the user through setup without ever asking them to paste a Canvas token, p
 Keep setup conversational; do not dump the whole procedure at once.
 
 1. Work out which kind of host you are:
-   - **Local agent with a shell** (Claude Code, Codex CLI, Cursor, VS Code, Claude Desktop with a local MCP server, and similar): the `canvas` command runs on the student's own machine and uses its OS credential vault.
+   - **Local agent with a shell** (Claude Code, Codex CLI, Cursor, VS Code, Claude Desktop with a local MCP server, and similar): the `canvas` command runs on the student's own machine and keeps the token in an owner-only file there.
    - **Remote MCP client** (ChatGPT, Claude.ai custom connectors, and other web-hosted agents): the engine is reachable only through a deployed `/mcp` URL. A `canvas` binary inside a cloud sandbox is not the student's machine and is not proof of connection.
 2. Check existing state before asking questions:
    - Local: run `canvas auth status`.
@@ -28,7 +28,7 @@ Explain how to create a personal access token in their own Canvas account: Accou
 
 ### Local agent
 
-- Prefer running `canvas auth setup`. It opens a loopback-only page where the user enters the address and token outside chat, and stores them in the OS credential vault (macOS Keychain, Windows Credential Manager, or Linux Secret Service).
+- Prefer running `canvas auth setup`. It opens a loopback-only page where the user enters the address and token outside chat, and saves the token to an owner-only file in the user's config folder. No keychain or password prompt is involved. Users who prefer a password manager can set `CANVAS_TOKEN_COMMAND` instead.
 - If `canvas` is not installed, point to the install step in the project README (`cargo install --git https://github.com/austinintelligence/Canvas-For-Agents --locked`).
 - If you cannot run local commands, ask the user to run `canvas auth setup` themselves on the machine running the MCP server.
 - Never read, transcribe, screenshot, log, or type the token for the user. Wait for them to say the secure page saved it.

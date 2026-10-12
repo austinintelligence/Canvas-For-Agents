@@ -4,7 +4,8 @@ There is deliberately no credential backup in this project or its release bundle
 
 Use one of these supported paths instead:
 
-- Local macOS, Linux, or Windows: run `canvas auth setup` and enter the Canvas URL and token in the loopback-only page. The token is stored in the OS credential vault. Windows uses Credential Manager; macOS uses Keychain.
+- Local Linux, macOS, or Windows: run `canvas auth setup` and enter the Canvas URL and token in the loopback-only page. The token is saved to `~/.config/canvas-for-agents/credentials.json` (`%APPDATA%\\canvas-for-agents` on Windows) with owner-only permissions.
+- Password manager: set `CANVAS_TOKEN_COMMAND` to a command that prints the token (`pass show canvas`, `secret-tool lookup service canvas`, `op read ...`). Nothing is stored by Canvas for Agents.
 - Local non-interactive setup: provide `CANVAS_BASE_URL` and `CANVAS_ACCESS_TOKEN` only in the private process environment. Do not save that environment or paste it into chat.
 - Hosted (remote MCP clients such as ChatGPT or Claude custom connectors): enter the Canvas URL and masked token on the private Connect page. The hosted service validates it and stores encrypted tenant-scoped credentials.
 

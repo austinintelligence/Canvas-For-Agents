@@ -12,12 +12,12 @@ Before either, confirm your school allows personal access tokens and this kind o
 Requires Rust 1.88 or newer ([rustup.rs](https://rustup.rs)). From a local checkout:
 
 ```bash
-CANVAS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/install-local.sh
+scripts/install-local.sh          # installs canvas into ~/.local/bin
 ```
 
-On macOS the script signs the binary with a stable identity. Keychain approval is tied to that identity, so after you choose **Always Allow** once, rebuilds and reinstalls don't ask for your password again. Find your identity with `security find-identity -v -p codesigning`. Without `CANVAS_SIGN_IDENTITY` the script signs ad hoc and macOS will ask again after each install.
+Without a checkout: `cargo install --git https://github.com/austinintelligence/Canvas-For-Agents --locked`.
 
-Without a checkout: `cargo install --git https://github.com/austinintelligence/Canvas-For-Agents --locked` (no stable signature, so expect keychain prompts after each install on macOS).
+Linux is the primary platform. Nothing depends on a desktop session, D-Bus, or a keyring, so it works the same over SSH, in containers, and on servers.
 
 **Windows:** use the MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`). If the build can't find a linker, install Visual Studio Build Tools with the "Desktop development with C++" workload. The command installs as `%USERPROFILE%\.cargo\bin\canvas.exe`; restart your terminal if that folder was just added to `PATH`.
 
@@ -30,7 +30,7 @@ Without a checkout: `cargo install --git https://github.com/austinintelligence/C
    canvas auth setup
    ```
 
-   A loopback-only page opens in your browser. Enter your school's Canvas address (for example `https://school.instructure.com`; a pasted course link also works) and the token. The token is stored in the OS credential vault.
+   A loopback-only page opens in your browser. Enter your school's Canvas address (for example `https://school.instructure.com`; a pasted course link also works) and the token. The token is saved to `~/.config/canvas-for-agents/credentials.json` with owner-only permissions. On a machine without a browser, use `canvas auth setup --no-open` and open the printed link from another device's browser over an SSH tunnel, or use `canvas auth login --url <address>` to type the token in the terminal.
 3. Check it:
 
    ```bash

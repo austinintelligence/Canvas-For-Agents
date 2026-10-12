@@ -31,7 +31,7 @@ Tests never touch a real Canvas account. Use `src/test_support.rs`: `mock_canvas
 | `src/assignment.rs` | The `canvas.assignment-task.v1` task packet and deliverable routing |
 | `src/plan_store.rs` | Plan records, atomic claims, uncertainty markers (files locally, Upstash hosted) |
 | `src/hosted_auth.rs`, `src/http.rs`, `api/mcp.rs` | Hosted OAuth, JSON-RPC framing, the Vercel entry point |
-| `src/config.rs`, `src/context.rs` | Profiles, OS credential vault, data folders, remembered course nicknames |
+| `src/config.rs`, `src/context.rs` | Profiles, XDG folders, remembered course nicknames; `src/credentials.rs` owns the token file and `CANVAS_TOKEN_COMMAND` |
 | `skills/` | Host-neutral agent skills (`school`, `canvas-setup`) |
 | `.claude-plugin/`, `.codex-plugin/`, `.mcp.json` | Host plugin manifests; keep them free of personal names |
 

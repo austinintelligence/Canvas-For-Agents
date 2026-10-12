@@ -8,7 +8,7 @@ Run `canvas <command> --help` for the complete flag list.
 
 | Command | What it does |
 | --- | --- |
-| `canvas auth setup` | Opens a local page on this computer to enter the Canvas address and token. The token goes to the OS credential store. |
+| `canvas auth setup` | Opens a local page on this computer to enter the Canvas address and token. The token is saved to `~/.config/canvas-for-agents/credentials.json` (`0600`). |
 | `canvas auth status` | Shows the active profile, the Canvas address, and whether the token is available. |
 | `canvas auth list` | Lists saved profiles. |
 | `canvas auth use <profile>` | Makes a saved profile the default. |

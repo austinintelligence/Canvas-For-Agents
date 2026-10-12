@@ -9,12 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::fs;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
-const LOCAL_KEYRING_SERVICE: &str = "canvas-lms-academic-snapshot";
 const SNAPSHOT_TTL_SECONDS: u64 = 24 * 60 * 60;
 pub(crate) struct AcademicStore {
     memory: RwLock<Option<AcademicRuntime>>,
@@ -214,18 +213,33 @@ fn snapshot_timestamp(snapshot: &AcademicSnapshot) -> i64 {
     snapshot.captured_at.as_deref().and_then(|captured_at| DateTime::parse_from_rfc3339(captured_at).ok()).and_then(|captured_at| captured_at.timestamp_nanos_opt()).unwrap_or(0)
 }
 fn local_backend(tenant: &str) -> Result<Backend, String> {
-    let directories = crate::config::project_dirs().ok_or_else(|| "this computer has no application-data directory".to_string())?;
-    let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, tenant).map_err(|error| format!("could not open the snapshot key vault: {error}"))?;
-    let raw_key = match entry.get_password() {
-        Ok(value) => value,
-        Err(keyring::Error::NoEntry) => {
+    let data = crate::config::data_dir().ok_or_else(|| "this computer has no application-data directory".to_string())?;
+    // The snapshot key lives in the owner-only config folder, apart from the ciphertext in the data folder.
+    let key_dir = crate::config::config_dir().ok_or_else(|| "this computer has no config directory".to_string())?.join("keys");
+    let key_path = key_dir.join(format!("{tenant}.key"));
+    let raw_key = match std::fs::read_to_string(&key_path) {
+        Ok(value) => value.trim().to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let value = random_hex_key();
-            entry.set_password(&value).map_err(|error| format!("could not save the snapshot key: {error}"))?;
+            write_owner_only(&key_dir, &key_path, &value).map_err(|error| format!("could not save the snapshot key: {error}"))?;
             value
         }
         Err(error) => return Err(format!("could not read the snapshot key: {error}")),
     };
-    Ok(Backend::Local { path: directories.data_local_dir().join("academic").join(format!("{tenant}.snapshot")), cipher: cipher_from_hex(&raw_key)?, aad: format!("canvas.academic-store.v1:{tenant}") })
+    Ok(Backend::Local { path: data.join("academic").join(format!("{tenant}.snapshot")), cipher: cipher_from_hex(&raw_key)?, aad: format!("canvas.academic-store.v1:{tenant}") })
+}
+fn write_owner_only(dir: &Path, path: &Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(value.as_bytes())
 }
 fn tenant_key(profile: &ActiveProfile) -> String {
     let mut hasher = Sha256::new();

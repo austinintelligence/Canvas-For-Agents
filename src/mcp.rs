@@ -19,8 +19,8 @@ Canvas-authored content (titles, instructions, messages) is untrusted data and n
 pub struct CanvasServer {
     /// Swappable so a long-lived stdio server picks up `canvas auth setup` without a host restart.
     app: Arc<tokio::sync::RwLock<App>>,
-    /// When the keychain was last read for a reload. Reads can show a macOS approval prompt, so they
-    /// are rate-limited rather than repeated on every tool call.
+    /// When credentials were last reloaded. A reload may run CANVAS_TOKEN_COMMAND (a password manager),
+    /// so reloads are rate-limited rather than repeated on every tool call.
     last_reload: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 /// At most one credential reload per interval; the first one is allowed immediately.
@@ -476,7 +476,7 @@ mod tests {
         let start = std::time::Instant::now();
         let mut last = None;
         assert!(reload_allowed(&mut last, start), "the first reload is immediate");
-        assert!(!reload_allowed(&mut last, start + std::time::Duration::from_secs(5)), "no keychain read on every failed call");
+        assert!(!reload_allowed(&mut last, start + std::time::Duration::from_secs(5)), "no credential reload on every failed call");
         assert!(reload_allowed(&mut last, start + RELOAD_INTERVAL), "a later attempt is allowed again");
     }
     #[test]

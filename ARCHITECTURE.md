@@ -46,13 +46,13 @@ The live request is authoritative. Reads retry transient failures (connect/timeo
 
 Only the `changes` intent advances the semantic baseline. Search ranking is shared by the live and snapshot paths: exact and substring tiers, then typo tolerance by optimal-string-alignment distance with a length-scaled threshold. A fresh snapshot may answer repeated fuzzy searches, but a miss always falls back to Canvas. Complete unscoped refreshes may advance the semantic baseline. Partial, capped, or course-scoped refreshes preserve the prior complete baseline and suppress removals; absence without coverage is not deletion.
 
-Local snapshots are memory-only unless explicitly enabled. Durable local ciphertext is atomically replaced and bound to a key in the OS vault. Hosted refreshes allocate a tenant-local Redis sequence before Canvas retrieval begins; tenant-bound ciphertext and compare-and-swap then prevent a slower older request from replacing a later-started refresh. Partial hosted comparisons invalidate the process cache so a concurrent remote advance forces a live read. Capture time is only a local/legacy fallback, and fingerprints exclude both time and sequence metadata.
+Local snapshots are memory-only unless explicitly enabled. Durable local ciphertext is atomically replaced and sealed with a per-tenant key kept in an owner-only file in the config folder, apart from the ciphertext. Hosted refreshes allocate a tenant-local Redis sequence before Canvas retrieval begins; tenant-bound ciphertext and compare-and-swap then prevent a slower older request from replacing a later-started refresh. Partial hosted comparisons invalidate the process cache so a concurrent remote advance forces a live read. Capture time is only a local/legacy fallback, and fingerprints exclude both time and sequence metadata.
 
 ## Credential and network boundary
 
 Every environment produces the same `ActiveProfile { base_url, token, ... }`, but providers differ:
 
-- local OS vault or explicit private environment;
+- local owner-only credentials file, `CANVAS_TOKEN_COMMAND`, or explicit private environment (no OS keychain);
 - hosted per-user encrypted OAuth session.
 
 Hosted requests have no deployment-key/query-string bypass and no global Canvas credential fallback. The base origin must be HTTPS, resolve only to permitted public addresses, and is DNS-pinned into the request client. Canvas bearer authorization is attached only to same-origin API requests. Redirects are followed manually with a bounded hop count; external file URLs use a separate pinned client and never receive the Canvas token.

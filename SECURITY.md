@@ -8,16 +8,19 @@ Please do not open a public issue for a security problem. Use GitHub's **Report 
 
 ## What is stored, and where
 
-| Data | Where | Protection |
+| Data | Where (Linux and macOS / Windows) | Protection |
 | --- | --- | --- |
-| Canvas access token | OS credential store: Keychain (macOS), Credential Manager (Windows), Secret Service (Linux) | Never written to a file, log, URL, or result. |
-| Profile (Canvas address, name, timezone) | `profiles.json` in your user config folder | Owner-only permissions (`0600`); contains no token. |
-| Course nicknames, periods, and cached course facts | `student-context.json` in your user data folder | Owner-only permissions; contains no credentials. |
-| Pending plans (previews waiting for approval) | `plans/` in your user data folder | Owner-only folder and files; expire after 15 minutes. |
-| Optional durable snapshots | User data folder | Encrypted with a key kept in the OS credential store; off by default. |
+| Canvas access token | `~/.config/canvas-for-agents/credentials.json` / `%APPDATA%\canvas-for-agents\credentials.json` | File `0600` in a `0700` folder, written atomically and created owner-only from the first byte; permissions are re-tightened if loosened. Never in a log, URL, or result. |
+| Token from a password manager (optional) | Wherever your `CANVAS_TOKEN_COMMAND` reads it | Not stored by Canvas for Agents. The command's error output is never echoed. |
+| Profile (Canvas address, name, timezone) | `~/.config/canvas-for-agents/profiles.json` | Owner-only; contains no token. |
+| Course nicknames and cached course facts | `~/.config/canvas-for-agents/student-context.json` | Owner-only; contains no credentials. |
+| Pending plans (previews waiting for approval) | `~/.local/state/canvas-for-agents/plans/` | Owner-only folder and files; expire after 15 minutes. |
+| Optional durable snapshots | `~/.local/share/canvas-for-agents/academic/` | Encrypted; the key is a separate owner-only file under `~/.config/canvas-for-agents/keys/`. Off by default. |
 | Downloads | The folder you name with `--to` or `save` | Written only inside that folder; existing files are renamed, skipped, or replaced only as you choose. |
 
-Data folders use a neutral `canvas-for-agents` name. Installations from the earlier `com.openai.canvas-lms` folder keep using it, so nothing is lost.
+The XDG variables (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`) are honoured, and `CANVAS_HOME` puts everything under one folder. No OS keychain is used, so there are no password prompts and nothing depends on a desktop session or D-Bus.
+
+**Trade-off:** an owner-only file is protected by your account's file permissions, not by a keychain unlock. Anyone who can read files as your user can read the token, which is the same model as `~/.config/gh/hosts.yml`, `~/.aws/credentials`, and `~/.ssh`. Use full-disk encryption, or set `CANVAS_TOKEN_COMMAND` to keep the token in a password manager.
 
 ## What is sent, and to whom
 
@@ -43,7 +46,7 @@ Data folders use a neutral `canvas-for-agents` name. Installations from the earl
 ## If your token may be exposed
 
 1. Revoke the token in Canvas (Account → Settings → Approved Integrations).
-2. Run `canvas auth logout` on each computer that stored it.
+2. Run `canvas auth logout` on each computer that stored it (this deletes it from `credentials.json`).
 3. Create a new token and run `canvas auth setup`.
 
 ## Known limits

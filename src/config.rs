@@ -1,7 +1,6 @@
 use crate::app::AppError;
 use crate::model::{ActiveProfile, ProfileSummary};
-use directories::ProjectDirs;
-use keyring::Entry;
+use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -12,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
-const SERVICE: &str = "canvas-lms-for-agents";
+const APP: &str = "canvas-for-agents";
 const STORE_RESPONSE_LIMIT: usize = 1024 * 1024;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ConfigFile {
@@ -21,25 +20,67 @@ pub struct ConfigFile {
     #[serde(default)]
     pub default_profile: Option<String>,
 }
-/// Per-user application folders. New installs use a neutral `canvas-for-agents` namespace; an
-/// install that already has data under the original `com.openai.canvas-lms` folders keeps using
-/// them, so upgrading never strands saved profiles, plans, or course context.
-pub(crate) fn project_dirs() -> Option<ProjectDirs> {
-    let current = ProjectDirs::from("", "", "canvas-for-agents");
-    let legacy = ProjectDirs::from("com", "openai", "canvas-lms");
-    match (current, legacy) {
-        (Some(current), Some(legacy)) if !current.config_dir().exists() && legacy.config_dir().exists() => Some(legacy),
-        (current, legacy) => current.or(legacy),
+/// Per-user folders, the same shape on every OS:
+///
+/// | | Linux and macOS (XDG) | Windows |
+/// | --- | --- | --- |
+/// | config (profiles, credentials, course nicknames) | `$XDG_CONFIG_HOME/canvas-for-agents` (`~/.config/...`) | `%APPDATA%\\canvas-for-agents` |
+/// | data (optional snapshots) | `$XDG_DATA_HOME/canvas-for-agents` (`~/.local/share/...`) | `%LOCALAPPDATA%\\canvas-for-agents` |
+/// | state (pending plans) | `$XDG_STATE_HOME/canvas-for-agents` (`~/.local/state/...`) | `%LOCALAPPDATA%\\canvas-for-agents\\state` |
+///
+/// `CANVAS_HOME` puts all three under one folder (portable installs, tests, containers).
+pub(crate) struct AppDirs {
+    pub config: PathBuf,
+    pub data: PathBuf,
+    pub state: PathBuf,
+}
+pub(crate) fn app_dirs() -> Option<AppDirs> {
+    if let Some(home) = non_empty_env("CANVAS_HOME").map(PathBuf::from) {
+        return Some(AppDirs { config: home.join("config"), data: home.join("data"), state: home.join("state") });
     }
+    let base = BaseDirs::new()?;
+    if cfg!(windows) {
+        let local = base.data_local_dir().join(APP);
+        return Some(AppDirs { config: base.config_dir().join(APP), data: local.clone(), state: local.join("state") });
+    }
+    // XDG on every Unix, including macOS, so dotfiles and backups look the same everywhere.
+    let xdg = |variable: &str, fallback: &str| non_empty_env(variable).map(PathBuf::from).filter(|path| path.is_absolute()).unwrap_or_else(|| base.home_dir().join(fallback)).join(APP);
+    Some(AppDirs { config: xdg("XDG_CONFIG_HOME", ".config"), data: xdg("XDG_DATA_HOME", ".local/share"), state: xdg("XDG_STATE_HOME", ".local/state") })
 }
 pub fn config_dir() -> Option<PathBuf> {
-    project_dirs().map(|dirs| dirs.config_dir().to_path_buf())
+    app_dirs().map(|dirs| dirs.config)
 }
 pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("profiles.json"))
 }
 pub fn plans_dir() -> Option<PathBuf> {
-    project_dirs().map(|dirs| dirs.data_local_dir().join("plans"))
+    app_dirs().map(|dirs| dirs.state.join("plans"))
+}
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    app_dirs().map(|dirs| dirs.data)
+}
+/// Earlier versions kept non-secret profiles and course nicknames in platform folders
+/// (`com.openai.canvas-lms`, then `canvas-for-agents` under Application Support or AppData).
+/// Copy them once so an upgrade keeps profiles and nicknames. Tokens lived in the OS keychain and
+/// are deliberately not read: reading them is what caused the approval prompts.
+fn migrate_legacy_config(config: &Path) {
+    if config.join("profiles.json").exists() || non_empty_env("CANVAS_HOME").is_some() {
+        return;
+    }
+    let candidates = [ProjectDirs::from("com", "openai", "canvas-lms"), ProjectDirs::from("", "", APP)];
+    let Some(legacy) = candidates.into_iter().flatten().map(|dirs| dirs.config_dir().to_path_buf()).find(|dir| dir != config && dir.join("profiles.json").is_file()) else {
+        return;
+    };
+    if fs::create_dir_all(config).is_err() {
+        return;
+    }
+    restrict_directory(config);
+    for name in ["profiles.json", "student-context.json"] {
+        let (from, to) = (legacy.join(name), config.join(name));
+        if from.is_file() && !to.exists() && fs::copy(&from, &to).is_ok() {
+            restrict_file(&to);
+        }
+    }
 }
 pub(crate) fn hosted_store() -> Result<Option<(reqwest::Client, String, String)>, String> {
     for (url_name, token_name) in [("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"), ("KV_REST_API_URL", "KV_REST_API_TOKEN")] {
@@ -87,6 +128,9 @@ pub fn load_file() -> Result<ConfigFile, AppError> {
     let Some(path) = config_path() else {
         return Ok(ConfigFile::default());
     };
+    if let Some(config) = path.parent() {
+        migrate_legacy_config(config);
+    }
     if !path.exists() {
         return Ok(ConfigFile::default());
     }
@@ -126,9 +170,6 @@ pub fn normalize_base_url(raw: &str) -> Result<String, AppError> {
     url.set_path("");
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
-pub fn keyring_entry(profile: &str) -> Result<Entry, AppError> {
-    Entry::new(SERVICE, profile).map_err(|error| AppError::Config(format!("The computer could not open its secure token store: {error}")))
-}
 pub fn load_active() -> Result<Option<ActiveProfile>, AppError> {
     let env_base = non_empty_env("CANVAS_BASE_URL");
     let env_token = non_empty_env("CANVAS_ACCESS_TOKEN");
@@ -150,11 +191,7 @@ pub fn load_active() -> Result<Option<ActiveProfile>, AppError> {
     let Some(summary) = config.profiles.get(&name) else {
         return Err(AppError::Config(format!("The Canvas profile \"{name}\" is not saved. Run canvas auth setup.")));
     };
-    let entry = keyring_entry(&name)?;
-    let token = entry.get_password().map_err(|_| AppError::Config(format!("The token for \"{name}\" is not available. Run canvas auth setup.")))?;
-    if token.trim().is_empty() {
-        return Err(AppError::Config(format!("The token for \"{name}\" is empty. Run canvas auth setup.")));
-    }
+    let token = crate::credentials::read(&name)?.ok_or_else(|| AppError::Setup(format!("No Canvas token is saved for \"{name}\". Run canvas auth setup, or set CANVAS_TOKEN_COMMAND.")))?;
     Ok(Some(ActiveProfile { name, base_url: normalize_base_url(&summary.base_url)?, token, user: summary.user.clone(), timezone: summary.timezone.clone() }))
 }
 pub fn save_profile(profile: &ActiveProfile) -> Result<(), AppError> {
@@ -162,15 +199,10 @@ pub fn save_profile(profile: &ActiveProfile) -> Result<(), AppError> {
     config.profiles.insert(profile.name.clone(), ProfileSummary { name: profile.name.clone(), base_url: profile.base_url.clone(), user: profile.user.clone(), timezone: profile.timezone.clone() });
     config.default_profile = Some(profile.name.clone());
     save_file(&config)?;
-    keyring_entry(&profile.name)?.set_password(&profile.token).map_err(|error| AppError::Config(format!("The token was not saved in the computer's secure store: {error}")))
+    crate::credentials::write(&profile.name, &profile.token)
 }
 pub fn remove_profile(name: &str) -> Result<(), AppError> {
-    match keyring_entry(name)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(error) => {
-            return Err(AppError::Config(format!("The saved Canvas token could not be removed from the computer's secure store: {error}")));
-        }
-    }
+    crate::credentials::remove(name)?;
     let mut config = load_file()?;
     config.profiles.remove(name);
     if config.default_profile.as_deref() == Some(name) {

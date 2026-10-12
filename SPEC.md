@@ -45,7 +45,7 @@ Routing is deterministic metadata. The plugin never invokes a model, opens a bro
 
 ## Authentication and network boundary
 
-The credential contract is `{ base_url, access_token }` using the student's personal Canvas token where allowed. Local adapters use the OS credential vault or an explicit private environment. Hosted Connect validates credentials against Canvas and stores encrypted tenant-scoped ciphertext. The MCP client receives opaque app access/refresh tokens, never Canvas credentials.
+The credential contract is `{ base_url, access_token }` using the student's personal Canvas token where allowed. Local adapters read an owner-only credentials file (`0600`, XDG config folder), a user-configured `CANVAS_TOKEN_COMMAND`, or an explicit private environment. No OS keychain is used, so no platform prompts. Hosted Connect validates credentials against Canvas and stores encrypted tenant-scoped ciphertext. The MCP client receives opaque app access/refresh tokens, never Canvas credentials.
 
 Hosted Canvas origins are HTTPS-only, resolve to public addresses, and are DNS-pinned. Redirects are manually bounded. Canvas bearer authorization is same-origin only and stripped from external transfer hops. Local explicitly configured self-hosted Canvas may use a private origin; hosted input may not.
 

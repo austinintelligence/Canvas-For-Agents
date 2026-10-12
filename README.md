@@ -20,7 +20,7 @@
 
 ## Your agent can work from your real Canvas
 
-Canvas for Agents connects the AI on your computer to your own school Canvas account, using your personal access token, stored in your computer's secure credential store. Ask normally:
+Canvas for Agents connects the AI on your computer to your own school Canvas account, using your personal access token, stored in an owner-only file on your computer. No keychain, no password popups. Ask normally:
 
 - "What is due today, and what is still missing from this week?"
 - "What changed in my classes since yesterday?"
@@ -61,8 +61,8 @@ You need Rust 1.88 or newer, your school's Canvas address, and a personal access
 1. Install the `canvas` command. From a checkout of this repository:
 
    ```bash
-   CANVAS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/install-local.sh   # macOS, keeps keychain approval across reinstalls
-   scripts/install-local.sh                                                                # Linux and Windows
+   scripts/install-local.sh     # Linux and macOS: installs to ~/.local/bin
+   cargo install --path . --locked   # Windows, or anywhere with cargo
    ```
 
 2. Connect your account. This opens a page on your computer, outside any chat, where you enter the Canvas address and token:
@@ -101,7 +101,7 @@ Never call school_prepare or school_commit unless I explicitly approve a specifi
 agent ──► school (read) ─────────────────────────────┐
      ──► school_prepare (preview, never writes) ──┤──► one Rust core ──► Canvas REST API
      ──► school_commit (token only, after approval)┘        │
-                                                             └─► OS credential store (your token)
+                                                             └─► ~/.config/canvas-for-agents (your token, 0600)
 ```
 
 - **Three MCP tools with honest risk labels.** Reads, previews, and commits are separate tools, so no write can hide inside a read.
@@ -112,7 +112,7 @@ agent ──► school (read) ────────────────�
 
 ## Safety
 
-- **Your token stays on your computer.** It lives in the OS credential store (Keychain, Credential Manager, or Secret Service), never in a file, a log, a URL, or the chat.
+- **Your token stays on your computer.** It lives in `~/.config/canvas-for-agents/credentials.json`, readable only by you (`0600`, like `gh` and `aws`), never in a log, a URL, or the chat. Prefer a password manager? Set `CANVAS_TOKEN_COMMAND` (for example `pass show canvas`) and nothing is stored.
 - **Changes are previewed and approved.** `school_prepare` shows exactly what would change, with a plan token that expires in 15 minutes. `school_commit` applies only that token, rechecks Canvas, writes, and reads back to verify.
 - **Uncertain writes are never retried.** If Canvas may have received a write but cannot confirm it, the result says so and the agent is told to read the target first.
 - **No deletion.** Canvas content is never deleted by this tool.
@@ -148,7 +148,7 @@ agent ──► school (read) ────────────────�
 
 <details><summary><strong>Can I use it without a shell, for example in a hosted chat?</strong></summary><br>Yes, through the optional hosted server. Each student then enters their own token on a private Connect page. See <a href="INSTALL.md#hosted-remote-mcp">hosted deployment</a>.</details>
 
-<details><summary><strong>Where is my data kept?</strong></summary><br>Your token is in the OS credential store. Course nicknames and cached course facts live in your user data folder and contain no credentials. Optional durable snapshots are encrypted. Requests go only to Canvas (and, in hosted mode, to your own server).</details>
+<details><summary><strong>Where is my data kept?</strong></summary><br>Your token is in an owner-only credentials file under <code>~/.config/canvas-for-agents</code>, or comes from your own <code>CANVAS_TOKEN_COMMAND</code>. Course nicknames and cached course facts live in your user data folder and contain no credentials. Optional durable snapshots are encrypted. Requests go only to Canvas (and, in hosted mode, to your own server).</details>
 
 ## Project status
 
