@@ -164,7 +164,7 @@ The aim: an agent almost never waits more than half a second on Canvas, and noth
 | Tier | What runs | Prototype | Used when |
 |---|---|---|---|
 | 1. Saved data | read saved data only | 3 ms | data younger than its maximum age |
-| 2. Light refresh, foreground | in parallel: per course, submissions with `updatedSince` in every state including unsubmitted (with `cachedDueDate`), plus the course list with scores, planner, unread count and announcements, as the command needs | 0.5 s, 14 requests | saved data stale |
+| 2. Light refresh, foreground | in parallel: per course, submissions with `updatedSince` in every state including unsubmitted (with `cachedDueDate`), plus planner, unread count and announcements, as the command needs. Course scores are re-read only when a grade changed, because that call alone takes 0.65 to 0.8 s | 0.5 s, 14 requests (scores not included) | saved data stale |
 | 3. Full check, background | every assignment's `_id updatedAt` and lean detail per course; refetch only what changed; detect removals | 1.4 s, 35 requests | every 30 minutes; when tier 2 sees an unknown assignment id |
 | 4. Cold | course list, then per course an assignments query and a submissions query, longest course first | 2.2 s, 28 requests (10.2 s today) | first run, new courses (only those), store format change, `--fresh` |
 
