@@ -1,248 +1,252 @@
 # Canvas for Agents: plan v3
 
+Status: proposal, 2026-12-11. Based on the code on branch `claude/great-faraday-w8uirx`. Nothing here is built yet.
+
 ## 1. Summary
 
-Rebuild the project as one library with three thin surfaces (the `canvas` CLI, a host-agnostic tool module, and the hosts that link it), starting from the code on branch `claude/great-faraday-w8uirx`. Fix what real use hit hardest: paper and external-tool work is missing from `due`, and every refresh re-downloads everything. Targets on the measured 11-course account: cold start 10.2 s to 3.5 s or less; refresh 5 s / 350 KB to 1 s / 30 KB or less; cached `show` 0 requests; brief 1.9 KB to 1.2 KB or less. The library is shaped to match how Genius calls it, so Genius can pin a real commit again. The plan proposes ending the golfed one-file style (Decision 1). Phases P0 to P7 are each shippable and gated; numbers are re-measured at each gate, never estimated.
+The current tool answers "what is due" quickly once data is saved, but it has four real problems:
+
+1. It hides work. On-paper, external-tool and no-submission assignments are left out of the default due list until they are graded.
+2. Every refresh re-downloads everything: about 5 s and 350 KB each time saved data is over 5 minutes old, and 10 s on first use.
+3. The most common real job, "read the assignment, then do the work", takes several calls and re-fetches every time.
+4. Genius and agents.rs cannot use it properly. Genius builds against a library revision that no longer exists; agents.rs has only a raw API passthrough.
+
+The plan: fix the due list and the sync on today's code first, then turn the single program into one library with a thin CLI on top, shaped to the calls Genius already makes.
+
+| Measure (same real account) | Today | Target |
+|---|---|---|
+| first `brief`, nothing saved | 10.2 s | 3.5 s or less |
+| refresh of assignments and submissions | 5 s, 185 KB | 1.5 s or less, 25 KB or less |
+| `show` on an assignment seen before | 2 requests | 0 requests |
+| repeated `find` | 22 requests | 2 or fewer |
+| brief size | 1.9 KB | 1.3 KB or less with more items listed |
+
+Targets are re-measured at each phase gate and published; none are estimates carried forward.
 
 ## 2. What we measured
 
 Live, read-only, release build, a real 11-course student account with 315 assignments.
 
-| Case | Today |
+| Case | Result today |
 |---|---|
-| first `canvas brief` (nothing saved) | 10.2 s, 6 requests; one GraphQL request takes 8.5 s and returns 185 KB |
-| refresh when data is over 5 min old | about 5 s; re-downloads about 350 KB every time; no incremental sync |
+| first `canvas brief` | 10.2 s, 6 requests; one GraphQL request takes 8.5 s and returns 185 KB |
+| refresh when data is over 5 minutes old | about 5 s; re-downloads about 350 KB; nothing incremental |
 | any command on saved data | about 5 ms, 0 requests |
 | `canvas show <ref> --full` | 0.3 to 0.6 s, 2 requests, never cached |
-| `canvas find <word>` | 1.3 s, 22 requests; 15 of them are 403/404 from courses that hide Files or Pages; repeated on every call |
+| `canvas find <word>` | 1.3 s, 22 requests; 15 are 403/404 from courses that hide Files or Pages, repeated on every call |
 
-Experiments on the same account, same fields as today's query:
+Experiments on the same account:
 
 | Experiment | Result |
 |---|---|
-| all 11 courses in one GraphQL query | 7.8 s |
-| 11 per-course queries, 6 at once | 2.2 s wall (3.5x faster) |
-| 3 courses per query, 4 at once | 3.8 s |
-| submissions with `updatedSince: <today>`, all courses, one query | 0.36 s, 1.2 KB |
-| assignment `_id updatedAt` only, all courses, one query | 2.5 s, 16.5 KB (per-course in parallel: to verify) |
+| all 11 courses in one GraphQL query (today's approach) | 7.8 s, 140 KB |
+| same data as 11 per-course queries, 6 at once | 2.2 s |
+| incremental refresh: per course, assignment `_id updatedAt` plus submissions with `updatedSince`, 6 at once | 1.1 s, 18 KB |
+| same, 4 at once | 1.4 s |
 
-`SubmissionFilterInput` has `updatedSince`, `gradedSince` and `submittedSince`, verified by introspection.
+`SubmissionFilterInput` has `updatedSince`, `gradedSince` and `submittedSince` (checked by introspection).
 
-209 of 315 assignments (66%) have submission types `on_paper` (103), `external_tool` (78) or `none` (28). The state rule (`st()`, `src/main.rs:74`) classes all of them "offline" and leaves them out of `due`, `due --missing` and the brief.
+**Hidden work.** 209 of the 315 assignments (66%) have submission types `on_paper`, `external_tool` or `none`. The state rule `st()` reports such an item as `offline` unless it is already graded, submitted, excused, marked done or flagged missing by Canvas, and the default `due` view and the brief leave `offline` items out. On the day of measurement two assignments were due that night; `canvas due` and `canvas brief` listed one. The other, an on-paper assignment, appeared only with `--all`. In total 37 assignments were `offline` at that moment: 3 upcoming, 16 past due, 18 undated. Undated work never appears in `due` at all, even with `--all`.
 
-The brief is already small (about 1.9 KB text, 2.5 KB JSON). Its waste: empty sections cost two lines each, a 24-row "graded" list (8 shown) includes items due months ago, one cross-posted announcement appears twice, and the course name repeats on every row.
+**Brief size.** The brief is already small (1.9 KB text, 2.5 KB JSON). Its waste: empty sections take two lines each, the "graded" list has 24 rows including items due months ago, a cross-posted announcement appears twice, and the course name repeats on every row.
 
 ## 3. What real use showed
 
-Anonymous aggregates from three months of the owner's real agent sessions. The dominant job is "read the assignment, then produce the work" (about 150 times). Next come "what is due today or tomorrow" (about 200 mentions, often proactive), missing and zero triage (about 100), grade watching and verifying after submit (about 110), and submitting (about 60 events: file upload, Google Assignments, text entry, an external LTI homework tool, on paper).
+From three months of the owner's agent sessions (anonymous counts): the dominant job was "read the assignment, then produce the work" (about 150 times). Then came "what is due today or tomorrow" (about 200 mentions, often proactive), missing and zero triage (about 100), grade watching and checking after a submit (about 110), and submitting (about 60 events across file upload, Google Assignments, text entry, an external homework tool, and paper).
 
-Recurring failures: on-paper and external-tool work absent from due lists ("the due list hides them"); handout links and Google Docs the API does not expose; blank descriptions where the prompt was given only in class; false "missing" (copied-course leftovers, paper hand-ins); grade passback lag from external tools; a stale attachment already on a submission; a scheduled upload that failed silently; and token setup over SSH (the OS keychain refuses SSH sessions, the local setup page fails when the browser is on another machine, and one token was pasted into chat).
+Recurring failures:
 
-Rubrics and teacher comments were rarely needed. No one complained about verbosity, so the aim is correctness and fewer round trips.
+- on-paper and external-tool work absent from the due list;
+- handout links and Google Docs the API does not return, and blank descriptions where the prompt was given only in class;
+- false "missing" items (copied-course leftovers, paper hand-ins);
+- grades from external tools arriving hours or days late;
+- a stale attachment already on a submission, and a scheduled upload that failed silently;
+- token setup over SSH: the OS keychain refuses SSH sessions, and the local setup page fails when the browser is on another machine.
 
-Code review of the current source found:
+Rubrics and teacher comments were rarely needed. Nobody complained that output was too long, so the aim is correct lists and fewer calls, with size held down.
 
-- `show` and `find` force syncs they do not need and clone the whole snapshot; nothing detail-level is cached; the snapshot is one JSON file rewritten whole with fsync even when a read only advances a cursor.
-- Undated assignments never appear (`due` requires a due date even with `--all`); `lock_at` is ignored; grade-group tables print drop rules without applying them; change detection misses removed or unpublished assignments and points changes.
-- JSON drops the `(untrusted)` marking, has no schema (only a `canvas.v3` label), omits empty keys; `--budget` truncates text only; `canvas api` rejects any query containing "mutation" (`src/main.rs:86`).
-- Writes: the approved summary ("comment a123 12 words") has no content digest, the plan token is an unkeyed hash, and there is no group-assignment warning or structured prepare/commit API for a host UI.
+Code review added: `show` and `find` trigger syncs they do not need; the whole snapshot is one JSON file, rewritten with fsync even when a read only advances a cursor; lock dates are ignored by the state rule; the grade-group table prints drop rules without applying them; change detection misses removed assignments and points changes; JSON output loses the `(untrusted)` marking, omits empty keys and ignores `--budget`.
 
 ## 4. Design
 
-### Decision 1: one library, three thin surfaces
+### Decision 1: one library, thin CLI
 
-Keep one package, `canvas-lms-agent`, with `[lib] name = "canvas"` and the `canvas` binary behind a `cli` feature (clap and rpassword only there). Today `Cargo.toml` has only a `[[bin]]` at `src/main.rs`, no lib.
+Keep one package, `canvas-lms-agent`, and add `[lib] name = "canvas"`. The `canvas` binary moves behind a `cli` feature (clap and rpassword only there). The library reads no environment variables, prints nothing and holds no global state: a `Canvas` handle is built per call from an origin, a token, an allow-list of hosts and an optional store. That is the shape a multi-student host needs. Blocking `ureq` stays; Genius already calls it under `spawn_blocking`.
 
-| Module | Role |
+| Module | Holds |
 |---|---|
-| `canvas::api` | `Canvas` handle, `Error{code,message,fix}`, reads |
-| `canvas::net` | `Origins`, SSRF and same-origin rules, proxy, bounded downloads |
+| `canvas::api` | `Canvas`, `Error { code, message, fix }`, read methods |
+| `canvas::net` | `Origins`, same-origin and SSRF rules, proxy, bounded downloads |
 | `canvas::token` (feature `seal`) | `Sealer`, `expiry_warning` |
-| `canvas::model` | `Work`, `Course`, status, route |
-| `canvas::sync`, `canvas::changes`, `canvas::store` | sync engine, pure diff, storage trait |
-| `canvas::tools` | host-agnostic tool definitions |
-| `canvas::writes` (feature `writes`, off by default) | prepare and commit; Genius's build contains no commit path |
+| `canvas::model`, `canvas::sync`, `canvas::changes`, `canvas::store` | types, sync engine, pure diff, storage trait |
+| `canvas::writes` (feature `writes`) | prepare and commit; off unless a host asks for it |
+| `canvas::mock` (feature `mock`) | the stateful fake Canvas, exported so hosts stop copying it |
 
-The library has no global state: no env reads, no printing, no clap types. A `Canvas` handle is built per call from (origin, token source, `Origins` allow-list, optional `Store`), as a multi-user host needs. Blocking `ureq` stays; both hosts already run blocking code off their async threads.
-
-Genius compatibility, from `genius-server/src/canvas.rs` and `main.rs` (field-level types marked "to verify" because the vendored copy is not in the Genius checkout):
+The surface Genius calls today, read from `genius-server/src` (`canvas.rs`, `main.rs`, `routes.rs`, `desk.rs`, `document_routes.rs`, `synthetic_submit.rs`, `tests/server.rs`):
 
 ```rust
-// Cargo: canvas = { package = "canvas-lms-agent", features = ["seal"] }
-canvas::api::{Canvas, Error}            // Error { code: &'static str (to verify), message: String, fix: Option<_> (type to verify) }
+canvas::api::Error { pub code: &'static str, pub message: String, pub fix: Option<_> } // exactly three public fields; code is open ("conflict" is used); fix type to confirm (only None is seen)
 Error::needs_new_token(&self) -> bool
-canvas::net::Origins::{Instructure, Hosts(Vec<String>), Loopback}   // PartialEq: Genius compares with !=
-canvas::token::Sealer::new(key)         // key type to verify
-Sealer::connect(&self, user: &str, origin: &str, token: &str, &Origins) -> Result<(Sealed, Profile)>
-Sealer::canvas(&self, user: &str, origin: &str, sealed: &_, canvas_user: &str, &Origins) -> Result<Canvas>
-canvas::token::expiry_warning(expires_at: &str, now: jiff::Timestamp) -> Option<String>
-Canvas::courses() -> Result<Vec<Course>>        // Course { id, code, label, score, grade, starts_at }
-Canvas::work(&self, course_ids: &[String]) -> Result<(Vec<Work>, Gaps)>
-Canvas::assignment(&self, course: &str, id: &str) -> Result<(Work, String)>
-Canvas::announcements(&self, ids: &[String], days: i64) -> Result<(Vec<Announcement>, Gaps)>
-// Work { id, course_id, title, due_at, points, state, score, submission_types }  (submission_types native, not patched)
-// Announcement { course_id, title, posted_at, author, text }
+canvas::net::Origins::{Instructure, Hosts(Vec<String>), Loopback}   // PartialEq; Loopback accepts http://127.0.0.1
+canvas::token::Sealer::new(key: [u8; 32])
+Sealer::connect(&self, user, origin, token, &Origins) -> Result<(Vec<u8>, Profile { id, name }), Error>
+Sealer::canvas(&self, user, origin, sealed: &[u8], canvas_user, &Origins) -> Result<Canvas, Error>
+canvas::token::expiry_warning(expires_at, now: jiff::Timestamp) -> Option<String>
+Canvas::courses(&self) -> Result<Vec<Course>, Error>                 // Course { id, code, label, score, grade, starts_at }
+Canvas::work(&self, course_ids) -> Result<(Vec<Work>, Vec<(String, String)>), Error>   // second value: (course_id, reason) gaps
+Canvas::assignment(&self, course, id) -> Result<(Work, String), Error>
+Canvas::announcements(&self, course_ids, days) -> Result<(Vec<Announcement>, Vec<(String, String)>), Error>
+// Work { id, course_id, title, due_at, points, state: &'static str, score, submission_types }
 ```
 
-A compile-time `genius_compat` test in this repo exercises every one of these signatures, so the library cannot drift from Genius again.
+Argument types are to be confirmed against each call site while writing a `genius_compat` test that compiles every one of these uses. Three points to be honest about:
 
-Readable source, `rustfmt` on, `scripts/minify.py` deleted, crate-wide clippy allows removed. This ends the golfed style `AGENTS.md` mandates today; it is the owner's decision (section 10). Reason: `src/main.rs` is 135 KB and one line is 39 KB (line 86), so an agent must pretty-print it before changing anything. Small readable modules let a contributor read the 5 to 10 KB it needs, and diffs, blame and review work again. Runtime speed and binary size do not depend on source formatting.
+- `Sealer`, `Origins`, `Profile`, `expiry_warning` and `announcements()` do not exist in this repo. They are new code with their own tests, not a refactor.
+- Tokens sealed by the lost revision cannot be opened by a new `Sealer`. An unreadable blob returns `auth_invalid`, which Genius already turns into "needs a new token". Each student reconnects once.
+- `seal` adds one authenticated-encryption crate behind its feature. The CLI build keeps today's 9 direct dependencies.
 
-### Decision 2: `canvas::tools`, one definition for every agent surface
+**Source style is the owner's decision** (section 10). The recommendation is readable modules, `rustfmt` on, and `scripts/minify.py` removed. Reason: `src/main.rs` is 135 KB with one 39 KB line, so every agent that changes it must reformat a copy first and read far more than the part it needs. Modules of 10 to 25 KB let a contributor read one. Speed and binary size do not depend on source formatting. If the golfed style stays, the same module split still works as several minified files, and the rest of this plan is unaffected.
 
-```rust
-pub struct ToolDef { name: &'static str, description: &'static str, schema: serde_json::Value, read_only: bool }
-pub struct ToolResult { text: String, complete: bool, gaps: Vec<Gap>, untrusted: bool }
-pub fn specs() -> Vec<ToolDef>;
-pub fn call(c: &Canvas, name: &str, args: &serde_json::Value) -> ToolResult;
-```
+### Decision 2: keep the eight state names; show everything with how it is handed in
 
-Two tools only, with both specs together under 1 KB because hosts resend them on every model request.
+The state names `missing, overdue, open, submitted, graded, excused, done, offline` are an interface: Genius matches on them in Rust and in its web app. They stay. What changes is what the views do with them, plus three additions to `Work`:
 
-```json
-{"name":"canvas","description":"Read the student's Canvas. Results list gaps when a source failed.",
- "input_schema":{"type":"object","properties":{
-   "action":{"enum":["brief","due","show","grades","changes","find","course","get"]},
-   "ref":{"type":"string"},"query":{"type":"string"},"days":{"type":"integer"}},
-  "required":["action"]}}
-{"name":"canvas_commit","description":"The only write. Needs a plan id and digest from a prepared plan.",
- "input_schema":{"type":"object","properties":{"plan":{"type":"string"},"digest":{"type":"string"}},
-  "required":["plan","digest"]}}
-```
-
-The CLI, an optional `canvas mcp` stdio mode, the agents.rs adapter and Genius's tools all call this module. This repo takes no dependency on agents.rs, which avoids cross-repo pins.
-
-### Decision 3: split status from route; hide nothing actionable
-
-Replace the single state rule with two fields.
-
-| Field | Values |
+| Addition | Meaning |
 |---|---|
-| `status` | open, submitted, graded, missing, late, excused, locked, not_yet_open, unknown |
-| `route` | upload, text, url, discussion, quiz, external_tool, paper, none |
+| `hand_in` | derived from all submission types: `upload`, `text`, `url`, `media`, `discussion`, `quiz`, `external tool`, `paper`, `nothing to hand in`; an assignment can have several |
+| flags | `late`, `locked`, `not yet open`, `zero posted` |
+| native fields | `submission_types`, `html_url`, `submitted_at`, `graded_at`, `updated_at` |
 
-Every assignment appears in due and missing views with its route. Paper and external-tool items are labelled, not dropped. Undated open work gets its own short section. `lock_at` and `unlock_at` are respected. A posted 0 with the missing flag shows as "missing (0 posted)". Copied-course leftovers stay hidden behind a count. `Work` carries `submission_types`, `html_url`, `submitted_at`, `graded_at` and `updated_at` natively. Every list result carries `complete` and `gaps`; corrupt or unsupported saved data becomes a gap, not a silent default (retiring the `.d()` defaults the October review flagged). Why: 66% of assignments were affected, and the owner's agent hit it in real use.
+View rules:
 
-Before and after, invented data:
+- Paper and external-tool items appear in `due` and the brief by default, labelled. New Quizzes arrive as external tools, so the label is "external tool or quiz: open in a browser".
+- A past-due item Canvas cannot verify reads "due passed, Canvas cannot see paper hand-ins". It is never called missing unless Canvas sets its own missing flag. This avoids bringing back false "missing" items.
+- Items with nothing to hand in collapse to a count (`+2 with nothing to hand in`), shown in full with `--all`.
+- Undated open work gets a short section of its own.
+- A lock date in the past shows as `locked`; a posted zero with Canvas's missing flag shows as "missing (0 posted)".
+- Copied-course leftovers stay hidden behind a count, as today.
 
 ```
-today:  Biology · Lab 4 report          Fri 14:00  open
-        (nothing for Chemistry · Worksheet 7, on paper)
-after:  Biology · Lab 4 report          Fri 14:00  open  upload
-        Chemistry · Worksheet 7         Fri        open  paper: Canvas cannot see hand-ins
-        Math · Unit test                Mon        open  external tool: grade arrives later
+today:  DUE 7D (1)
+        a101  Biology    Lab 4 report      Fri 23:59  open
+after:  DUE 7D (2) · +1 with nothing to hand in
+        Biology    a101 Lab 4 report       Fri 23:59  open  upload
+        Chemistry  a102 Worksheet 7        Fri 23:59  open  paper
 ```
 
-### Decision 4: sync engine, parallel cold and incremental refresh
+Every list result carries `complete` and gaps. Saved data that is corrupt or from an unsupported version becomes a visible gap, replacing today's silent defaults.
+
+### Decision 3: sync engine
 
 | Part | Behaviour |
 |---|---|
-| (a) Cold | courses, planner, user and inbox in parallel, then one GraphQL query per course, up to 6 at once, backing off on the rate-limit header |
-| (b) Refresh | submissions with `updatedSince` (last sync minus a safety overlap); a light per-course assignment `updatedAt` scan, then refetch only changed assignments; planner with ETag (already done); full resync at most hourly, on `--fresh`, or when the course list changes |
-| (c) Detail cache | assignment detail (instructions, rubric, attachments) keyed by assignment `updatedAt` plus submission update time, so `show` is usually 0 requests |
-| (d) Capability cache | per course, remember for 24 h that Files, Pages or Modules returned 403/404, so `find` stops repeating them; `find` searches saved data first |
-| (e) Store | a `Store` trait (get and put named blobs); hosts pass their own (Genius's SQLite). CLI default: per-source files plus a tiny cursor file, so advancing a cursor does not rewrite the snapshot |
-| (f) Freshness and diff | `Freshness::{Fresh, MaxAge(d), StaleOk, Offline}`, and a pure `changes(old, new)` with the "both reads complete" rule; change detection also covers removed or unpublished assignments and points changes |
+| Cold | courses, planner, profile and inbox in parallel; then one GraphQL query per course, 4 to 6 at once, dropping to 1 when the rate-limit header runs low (as today) |
+| Refresh | per course, one small query: every assignment `_id updatedAt`, plus submissions with `updatedSince`. Refetch only assignments whose `updatedAt` moved. Full resync at most hourly, on `--fresh`, and when the course list changes |
+| Detail cache | assignment detail keyed by assignment `updatedAt` and submission update time, with a 15-minute limit because rubric or file edits may not move `updatedAt`; `--fresh` bypasses it |
+| Capability cache | remember for 24 hours that a course's Files, Pages or Modules returned 403/404; `find` searches saved data first |
+| Store | a `Store` trait (get and put named blobs). The CLI default is one file per source plus a small cursor file. Genius passes its own SQLite. No SQLite dependency here |
+| Course filter | sync takes the list of courses to read, so a host never fetches courses a student excluded |
 
-Targets on the measured account: cold 3.5 s or less (10.2 s today); refresh 1 s or less and 30 KB or less (5 s and 350 KB today); warm 10 ms or less (keep); cached `show` 0 requests; repeat `find` 2 requests or fewer. GraphQL fragments keep the no-aliases rule.
+Rules that keep incremental sync honest:
 
-### Decision 5: agent interface built around the real jobs
+- The `updatedSince` value comes from Canvas's clock (the response `Date` header of the previous sync) minus an overlap, never the local clock.
+- Canvas works out `missing` and `late` when asked, so a due date passing does not touch the submission (to verify on the mock and live). Any unsubmitted item whose due date passed since the last sync is refetched by id.
+- Removed and unpublished assignments are detected by comparing the full id set from the scan, and only for courses whose scan completed.
+- A course whose scan fails becomes a gap. Its older data is shown as older, with its age.
+- The first sync after an upgrade, or after a store format change, records no changes.
+- The mock gains tests for each case above, and for GraphQL pagination, which it cannot exercise today.
 
-- **Task packet.** `canvas show <ref>` becomes the packet by default (no `--full`): instructions as text, the route and exactly how to hand it in, points and weight, due and lock dates, the existing submission (attempt, attachments already on it, comments), the rubric only when present, and every link classified. Classes: Canvas file (ref and size; `--files` downloads them in the same call), Google Doc or Drive ("needs the student's Google sign-in"), external tool ("open in a browser"). An empty description gets an explicit hint: "prompt may be on paper or given in class". One call replaces find, show, get.
-- **Brief.** Empty sections collapse into one "none:" line, rows group by course, the graded list is the newest 5, cross-posted announcements merge, and `--since-last` shows the delta (per-consumer cursors exist). Target 1.2 KB or less (1.9 KB today).
+### Decision 4: commands built around the real jobs
 
-```
-today:  Missing / (none) / Graded / Biology · Lab 3 ... (24 rows, 8 shown, some months old)
-after:  Biology: Lab 4 report Fri 14:00 (upload) · Quiz 6 Mon (quiz)
-        Graded (newest 5): ...      none: missing, locked
-```
+- **`canvas show <ref>` returns the task packet by default.** Instructions as text; how to hand it in; points and weight; due and lock dates; the existing submission (attempt, files already attached, comments); the rubric when there is one; and every link classified: Canvas file (ref and size), Google Doc ("needs the student's Google sign-in"), external tool ("open in a browser"). An empty description says so: "no instructions in Canvas; the prompt may be on paper or given in class". `--files` also downloads the Canvas files. `--full` is kept as a no-op so existing skills keep working.
+- **Brief.** Empty sections collapse to one `none:` line; rows group by course; the graded list is the newest 5; cross-posted announcements merge; `--since-last` prints only what changed for that consumer.
+- **JSON.** Stay on `canvas.v3` and change it only by addition, because Genius's older runner parses it: keys always present (null when unknown), `complete` and gaps in the envelope, `--budget` applied by dropping whole rows with a `+N more` marker. Publish the schema in `docs/`.
+- **Untrusted text.** One notice in the envelope names the fields that hold Canvas-authored text, and text output keeps its `(untrusted)` delimiters. The real defence against instructions hidden in assignment text stays the write approval in Decision 5.
+- **Help.** Real `--help` descriptions (empty today), with `docs/reference.md` generated from them. The skill-drift test stays.
+- **Auth for headless hosts.** Keep the hidden prompt and `CANVAS_TOKEN_COMMAND`; add a token-file option so a host need not use the environment. The plain 0600 file stays the CLI default because OS keychains fail over SSH. `SSL_CERT_FILE` (added on this branch) and `NO_PROXY` are honoured.
+- **Genius's four carried patches** go upstream: `submission_types` on `Work`, the proxy hook, the bounded-download policy, and `api --page-envelope`.
 
-- **JSON contract `canvas.v4`.** Published schema in docs; stable keys (null, never omitted); `complete` and `gaps` in the envelope; all Canvas-authored strings under an `untrusted` object; the budget applies to every format by dropping whole rows with a "+N more" marker.
-- **Help and docs.** Real `--help` descriptions (empty today); `docs/reference.md` generated from them; the skill stays about one screen.
-- **Grades.** `grades --what-if <ref>=<score>`, and correct group math: apply drop rules, or print no group numbers.
-- **Headless auth.** Token from a stdin prompt, `CANVAS_TOKEN_COMMAND`, a token file or file descriptor (so hosts need not use the environment), and sealed blobs for hosts (`seal`). The plaintext 0600 file stays the CLI default because OS keychains fail over SSH; the local setup page stays optional. `NO_PROXY`, the loopback exemption and `SSL_CERT_FILE` (added on this branch) are honoured. `canvas api` refuses mutations by parsing the operation type, not by substring. Genius's three carried patches (proxy hook, bounded downloads, `api --page-envelope`) are upstreamed.
+Token cost is measured on a fixed mock fixture (bytes and tokens for `brief`, `due`, `show`), so changes can be compared release to release.
 
-### Decision 6: writes approved against content, usable from a host UI
+### Decision 5: writes
 
-The state machine and every `AGENTS.md` invariant stay (uncertain marker before sending, no retries, exit 9 never replayable, writes off by default). Added:
+Every invariant in `AGENTS.md` and `SECURITY.md` stays: only commit writes, the uncertain marker is written before sending, no write is retried, "maybe applied" exits 9 and is never replayable, writes are off by default.
 
-- The summary line carries a short content digest (SHA-256 prefix of the text or file), so a human who approves the exact call approves that content.
-- Plan tokens become HMACs with a key in the config dir.
-- Previews warn on group assignments and when an attachment is already on the submission.
-- After commit, the read-back proof (what Canvas now shows) is returned.
-
-```rust
-// feature "writes"
-writes::prepare(&Canvas, Op) -> Plan { id, summary, digest, preview }
-writes::commit(&Canvas, &plan_id, &digest) -> Outcome { Applied{proof} | Rejected{reason} | Unknown{note} }
-```
+- **CLI.** `prepare` then `commit <token> '<summary>'` is unchanged, so the existing approval hook still matches. The hook changes from a fixed message to one that prints the plan's preview, so the person approving sees the text or file name, size and hash at the moment of approval.
+- **Hosts with their own approval screen.** `writes::run(&Canvas, Op) -> Outcome { Applied { proof } | Rejected { reason } | Unknown { note } }` performs the same recheck, marker, send and read-back in one call. The host shows the full operation (target, text or file) to the student and binds approval to exactly those arguments; no plan has to be stored between steps.
+- **Turning writes on in a host** is an explicit argument when the handle is built, per student. A handle built read-only cannot write. Genius builds without the `writes` feature at all.
+- **Previews** warn when the assignment is a group assignment and when a file is already attached to the submission. `proof` is what Canvas shows after the write.
 
 ## 5. How it fits Genius
 
-Genius links this project as a library (`genius-server/Cargo.toml:26`). Its `dependencies.ps1:35` pins revision `fa9325b`, which does not exist in this repo or on GitHub and cannot be recovered; `canvas/PIN.md` still names `8eaaecd`, which does exist here. The library therefore has to be rebuilt here to match Genius's call sites, which is what Decision 1 and the compat test do. Genius also patches `Work` to add `submission_types` (`dependencies.ps1:83-88`); that becomes native.
+Genius links this project as a library (`genius-server/Cargo.toml:26`) pinned to revision `fa9325b` (`dependencies.ps1:35`). That revision is in neither this repo nor GitHub, and the owner has confirmed it cannot be supplied, so the library is rebuilt here.
 
 | Genius today | After |
 |---|---|
-| own SQLite snapshot row per student | passes a `Store` over that SQLite; keeps per-student rows |
-| own 15-minute freshness (`FRESH_SECS`, `snapshot.rs:9`), single-flight, stale-while-revalidate | calls with `Freshness::MaxAge(15 min)`; single-flight and stale-while-revalidate stay in Genius, since they are host policy |
-| own `snapshot::changes(old, new)` | deletes it and calls `canvas::changes` |
-| three legacy patches | proxy hook, bounded downloads, page envelope upstreamed; appliers deleted |
-| read-only | builds without the `writes` feature: no commit path compiled in |
+| pins a revision that does not exist; patches `Work` on import | pins a real commit; no patch |
+| state names matched in Rust and the web app | unchanged names |
+| own SQLite rows per student | unchanged; optionally passed in as the `Store` |
+| own 15-minute freshness, single-flight, serve-stale-then-refresh | stays in Genius: that is host policy. Refreshes get cheaper through Decision 3 |
+| own `snapshot::changes(old, new)` | `canvas::changes` reproduces its kinds exactly (`added, removed, due_changed, newly_missing, missing_cleared, grade_changed`) and its rule: due and grade changes always; added, removed and newly missing only when the course was read completely both times. Genius's tests are ported. Deleting Genius's copy is optional |
+| copy of the test mock that parses one aliased query | uses `canvas::mock` |
+| read-only | builds without `writes` |
 
-Multi-student use stays one `Canvas` handle per student per call. Genius's dev machine is Windows 11, so the library must build and pass its tests there.
+Genius's development machine is Windows 11, so `cargo test` for the library on Windows is a release gate.
 
 ## 6. How it fits agents.rs
 
-agents.rs tools implement `agents_tools::Tool { fn spec(&self) -> ToolSpec; fn run(&self, user, args) -> BoxFuture<Outcome> }` (`crates/agents-tools/src/lib.rs:30`), with hand-written JSON schemas, `Impact::{ReadOnly, Writes, External}` and `ApprovalPolicy::{Never, Always, AskUnless, AskWhen}` (`crates/agents-core/src/tool.rs:10,20`), and `Outcome::{Applied, Pictures, NotApplied, Unknown}` (`tool.rs:153`). It already has a raw `canvas` tool (`crates/agents/src/connections/tools.rs:46-75`: GET any REST path, raw JSON, `Impact::ReadOnly`, `ApprovalPolicy::Never`, answers capped at 16 KiB). It also injects `CANVAS_BASE_URL`, `CANVAS_ACCESS_TOKEN` and `CANVAS_READ_ONLY` into sandbox shells (`connections/secrets.rs:86-88`), which its own review flags as a leak.
+agents.rs has a built-in `canvas` tool (`crates/agents/src/connections/tools.rs:46-75`): it GETs any REST path and returns raw JSON capped at 16 KiB, with no due-date logic, no saved data and no writes. It also puts `CANVAS_BASE_URL`, `CANVAS_ACCESS_TOKEN` and `CANVAS_READ_ONLY` into every sandbox shell command so the `canvas` CLI works there (`connections/secrets.rs:80-88`).
+
+Recommended, as work in the agents.rs repo:
 
 | Item | Mapping |
 |---|---|
-| adapter | about 20 lines in agents.rs that turn `ToolDef` into `ToolSpec` and `ToolResult` into `Outcome`; replaces the raw `canvas` tool |
-| `canvas` | `Impact::ReadOnly`, `ApprovalPolicy::Never` |
-| `canvas_commit` | `Impact::External`, `ApprovalPolicy::Always`; approval is bound to the hash of (name, args), which include the digest |
-| exit 9 "maybe applied" | `Outcome::Unknown` |
-| token | passed in-process to the `Canvas` handle, so the shell-env injection is deleted |
-| size | two specs under 1 KB suit prompt caching; results stay under the 16 KiB cap via the row-drop budget |
+| read tool | one tool `canvas` with an `action` argument (`brief, due, show, grades, changes, find`), `Impact::ReadOnly`, `ApprovalPolicy::Never`. One small spec, because specs are resent on every model request |
+| write tool | `canvas_write` carrying the whole operation (target, text or file path), `Impact::External`, `ApprovalPolicy::Always`. agents.rs binds approval to the hash of those arguments, so the student approves the content |
+| "maybe applied" | `Outcome::Unknown`, which agents.rs never retries |
+| per user | the handle is built per call from that user's stored connection; nothing is read from the process environment |
+| placement | in the `agents` server crate next to the current tool. `agents-tools` must build for wasm32 and `ureq` does not |
+| tests | against `canvas::mock` on loopback; tool names written as literals so the docs check in `tests/docs.rs` sees them |
 
-An optional `canvas mcp` stdio mode serves other hosts; agents.rs MCP tools ask approval on every call unless the user trusts the server, so the native adapter is the main path.
+This is a few hundred lines, not a one-line swap. The token in the shell environment can be removed only if agents.rs stops running the CLI in its sandbox; otherwise it should be supplied through `CANVAS_TOKEN_COMMAND`. No dependency from this repo on agents.rs.
 
-## 7. Phases, gates, goals
+## 7. Phases and gates
+
+There is no hosted CI, so every gate is run locally before the phase is called done.
 
 | Phase | Work | Gate |
 |---|---|---|
-| P0 | Hygiene: rotate the committed token (commits 7db7680, 4222f14) and the token pasted into chat, purge history; credential patterns in `.gitignore`; one version string (`Cargo.toml` says `2.0.0-dev`); fix README counts (says 3.8 MB, 85 crates; today 4.66 MB, 118 lockfile packages) | secret scan clean; versions agree |
-| P1 | Golden-output tests for every command against `tests/mock`; mock coverage for GraphQL pagination | goldens pass on today's code |
-| P2 | Restructure, no behaviour change: readable modules, lib plus bin, compat surface and test, mock exported | goldens identical; warm start and binary size within 10%. Genius can pin a real commit |
-| P3 | Model fix: status and route, undated, locks, gaps | new goldens reviewed; no assignment lacks a row |
-| P4 | Sync engine | measured targets in Decision 4, published |
-| P5 | Task packet, brief, JSON v4, budgets, `canvas::tools` | brief 1.2 KB or less; schema tests; two specs under 1 KB |
-| P6 | Writes changes | `tests/writes.rs` covers digest, HMAC, proof, Unknown |
-| P7 | agents.rs adapter replaces raw tool and token injection; Genius deletes its diff, freshness and legacy patches; optional `canvas mcp` | host test suites green |
+| P0 | Housekeeping: revoke the Canvas token that was pasted into a chat. Check what the October secret alert pointed at (the token-shaped strings in history look like test fixtures) and rewrite history only if a real token is confirmed. Add credential file patterns to `.gitignore`. One version string. Correct the README counts (4.66 MB, 118 lockfile packages) | secret scan clean; versions agree |
+| P1 | On today's code: per-course parallel GraphQL; Decision 2's view rules for `due` and the brief | tests pass; cold `brief` re-measured; the on-paper case from section 2 is listed |
+| P2 | Safety net: golden-output tests for every command against the mock; mock pagination; direct tests for redaction, SSRF and commit | goldens pass on P1 code |
+| P3 | Restructure with no behaviour change: format first without renaming, split into modules, rename last; `[lib]` plus `cli` feature | goldens identical; warm start and binary size within 10% |
+| P4 | Genius surface: `Origins`, `Sealer`, `announcements`, `Store`, course filter, `canvas::changes`, `canvas::mock`, `genius_compat` test, Windows test run | Genius builds and passes its suite against a commit of this repo |
+| P5 | Incremental refresh, detail cache, capability cache, per-source store | section 1 targets met and published; incremental-sync mock tests pass |
+| P6 | Task packet, brief tightening, JSON additions, budgets, help text, token-cost fixture | size targets met; schema tests |
+| P7 | Writes: preview-printing hook, `writes::run`, group and attachment warnings | `tests/writes.rs` extended; Unknown never replays |
+| P8 | agents.rs tool (in that repo); Genius drops its patches and mock copy | both host suites green |
 
-Goals by phase (an X marks a main contribution):
+P1 delivers the two largest user-visible gains before any restructuring. P3 is the riskiest step, which is why P2 comes before it and why renaming comes last.
 
-| Goal | P0 | P2 | P3 | P4 | P5 | P6 | P7 |
-|---|---|---|---|---|---|---|---|
-| faster | | | | X | X | | |
-| better for agents | | | X | | X | X | X |
-| more token-efficient | | | | | X | | X |
-| better in actual use | | | X | X | X | X | |
-| works in Genius and agents.rs | | X | | | | | X |
-
-The two cheapest wins, per-course parallel GraphQL (2.2 s against 7.8 s) and showing paper and external-tool work in `due`, are small enough to ship on today's code before P2 if the owner wants results this week.
+| Goal | Phases |
+|---|---|
+| faster | P1, P5 |
+| better for agents | P1, P6, P7 |
+| more token-efficient | P6 (output), P8 (one small tool spec in place of raw JSON) |
+| better in real use | P1, P5, P6 |
+| works in Genius and agents.rs | P4, P8 |
 
 ## 8. What stays the same
 
-The error taxonomy (stable codes, exit codes, `FIX` text; `state_uncertain` exit 9 never replayable); the prepare-then-commit state machine and every `AGENTS.md` invariant; the redaction layer, SSRF and same-origin token rules; one mapper over REST and GraphQL; per-consumer change cursors; the stateful mock Canvas in `tests/mock`; about 5 ms warm start; 9 direct dependencies; read-only live checks (`scripts/bench.sh`) and tests that never touch a real Canvas.
+The error codes, exit codes and `FIX` text; the prepare-then-commit state machine; redaction of everything shown; token only to the Canvas origin, with storage hosts required to be public https; one mapper over REST and GraphQL with no field aliases; per-consumer change cursors; "unknown stays unknown" and "first fetch records no changes"; about 5 ms on saved data; tests that never touch a real Canvas.
 
-## 9. Non-goals
+## 9. Not in this plan
 
-No daemon or background process; no async runtime; no SQLite in this repo; no MCP-first design (v1.1's MCP cost about 9 KB of schemas per session); no browser automation, quiz taking or deletes; no multi-user hosting features beyond a stateless per-call handle (multi-user use needs school or Instructure approval, see `SECURITY.md`).
+No daemon or background process. No async runtime. No SQLite in this repo. No MCP server: the 1.1 server cost about 9 KB of schemas per session, and agents.rs asks for approval on every MCP call unless the server is trusted. No what-if grade calculator. No browser automation, quiz taking or deletes. No hosted multi-user features beyond a per-call handle; multi-user use needs school or Instructure approval (`SECURITY.md`).
 
-## 10. Open questions for the owner
+## 10. Decisions for the owner
 
-1. Approve ending the golfed style and deleting `scripts/minify.py`?
-2. Should agents.rs replace its raw `canvas` tool now, or keep both for one release?
-3. Is `canvas mcp` wanted at all?
-4. Is Windows a tested platform for the CLI, or only for the library Genius builds?
-5. Ship the two cheap wins on today's code first, or go straight to P0 to P2?
+1. **Source style.** End the golfed one-file style and delete `scripts/minify.py` (recommended), or keep it and split into several minified files?
+2. **Reconnect.** Accept that each Genius student reconnects Canvas once, because tokens sealed by the lost revision cannot be read?
+3. **agents.rs.** Replace its raw `canvas` tool with the library-backed one, and stop putting the token in sandbox shells?
+4. **Windows.** Is Windows a tested platform for the CLI too, or only for the library Genius builds?
