@@ -13,15 +13,17 @@ The current tool answers "what is due" quickly once data is saved, but it has fo
 
 The plan: fix the due list and the sync on today's code first, then turn the single program into one library with a thin CLI on top, shaped to the calls Genius already makes.
 
-| Measure (same real account) | Today | Target |
-|---|---|---|
-| first `brief`, nothing saved | 10.2 s | 3.5 s or less |
-| refresh of assignments and submissions | 5 s, 185 KB | 1.5 s or less, 25 KB or less |
-| `show` on an assignment seen before | 2 requests | 0 requests |
-| repeated `find` | 22 requests | 2 or fewer |
-| brief size | 1.9 KB | 1.3 KB or less with more items listed |
+| Measure (same real account) | Today | Target | Prototype measured |
+|---|---|---|---|
+| first `brief`, nothing saved | 10.2 s | 2.5 s or less | 2.2 s |
+| refresh when saved data is stale | 5 s, 350 KB | 0.6 s or less | 0.5 s |
+| full change check (new and edited assignments too) | none: full re-download | 1.5 s or less | 1.4 s |
+| typical agent question | one call, sometimes a 5 s wait | answered from saved data, never waits | 3 ms |
+| `show` on an assignment due in the next 3 days | 2 requests | 0 requests | not built |
+| repeated `find` | 22 requests | 2 or fewer | not built |
+| brief size | 1.9 KB | 1.3 KB or less with more items listed | not built |
 
-Targets are re-measured at each phase gate and published; none are estimates carried forward.
+"Prototype measured" is a script making the same requests the design calls for, from this environment, each request on a new connection. The Rust build must match or beat it at each phase gate, and the numbers are published.
 
 ## 2. What we measured
 
@@ -45,6 +47,19 @@ Experiments on the same account:
 | same, 4 at once | 1.4 s |
 
 `SubmissionFilterInput` has `updatedSince`, `gradedSince` and `submittedSince` (checked by introspection).
+
+**Where the time goes.** Network and connection setup cost about 70 to 80 ms per request here. Almost all the rest is Canvas's own server work: its `X-Runtime` header showed 1.1 to 1.5 s of server time for a GraphQL answer only 2.7 KB long. So the speed levers are asking Canvas for less work, asking in parallel, asking less often, and not making the agent wait at all. Byte counts barely matter.
+
+| Finding (live, read-only) | Measured |
+|---|---|
+| splitting each course into an assignments query and a submissions query | the largest course went from 2.0 s to 0.9 s of server time |
+| three submission fields (`grade`, `gradeHidden`, `unreadCommentCount`) | cost 0.58 s of the 0.93 s submissions query on the largest course; without them it takes 0.33 s |
+| REST instead of GraphQL (`assignments?include[]=submission`) | 2.3 to 4.2 s per course: GraphQL stays |
+| GraphQL page cursors | plain base64 offsets (`MjA` is "20"), so every page of a large course can be requested at once |
+| ETag revalidation | ETags are stable, but Canvas answered 200 with the full body when the ETag matched (seen through this environment's proxy; to verify elsewhere). It still saves the parse and diff, not the download |
+| planner as a shortcut | 0.07 to 0.2 s once Canvas has it cached, but it missed 15 of the 54 assignments due in its window, 12 of them external-tool work, so it cannot replace the assignment list |
+| calendar feed | 2 s and 204 KB with no submission state: not useful |
+| saved data, release build | `brief` 3.4 ms, `due` 2.9 ms per run, averaged over 50 runs |
 
 **Hidden work.** 209 of the 315 assignments (66%) have submission types `on_paper`, `external_tool` or `none`. The state rule `st()` reports such an item as `offline` unless it is already graded, submitted, excused, marked done or flagged missing by Canvas, and the default `due` view and the brief leave `offline` items out. On the day of measurement two assignments were due that night; `canvas due` and `canvas brief` listed one. The other, an on-paper assignment, appeared only with `--all`. In total 37 assignments were `offline` at that moment: 3 upcoming, 16 past due, 18 undated. Undated work never appears in `due` at all, even with `--all`.
 
@@ -136,25 +151,60 @@ after:  DUE 7D (2) · +1 with nothing to hand in
 
 Every list result carries `complete` and gaps. Saved data that is corrupt or from an unsupported version becomes a visible gap, replacing today's silent defaults.
 
-### Decision 3: sync engine
+### Decision 3: speed
+
+The aim is that an agent almost never waits on Canvas, and that when it must, the wait is as short as Canvas's server allows.
+
+**Freshness tiers.** Each command uses the cheapest tier that gives correct data.
+
+| Tier | What runs | Prototype | Used when |
+|---|---|---|---|
+| 0. Already in context | a short brief injected before the agent asks: a session-start hook in Claude Code, or the host (Genius already puts a snapshot in its prompt) | 0 tool calls | opt-in, at session start |
+| 1. Saved data | read saved data only | 3 ms | data younger than its maximum age |
+| 2. Light refresh | in parallel: submissions with `updatedSince` per course (full fields), planner, unread count, announcements | 0.5 s, 14 requests | saved data stale |
+| 3. Full check | tier 2, plus every assignment's `_id updatedAt` per course (pages in parallel); refetch only assignments that changed | 1.4 s, 35 requests | every 30 minutes, when tier 2 sees an unknown assignment id, on `--fresh` |
+| 4. Cold | plain course list, then per course an assignments query and a submissions query (lean fields), with planner, profile, scores, unread and announcements, 12 at once | 2.2 s, 28 requests (10.2 s today) | first run, new course list, store format change |
+
+**Never make the agent wait.**
+
+- **Answer now, refresh after.** When saved data is past its maximum age but under an hour old, the command answers from it at once, shows its age on line 1 as it does today, and starts a one-shot `canvas sync` child process that exits when done. The next call sees fresh data. `--fresh` still waits. Writes always recheck Canvas live, so this never affects a submit. A config switch turns it off.
+- **Prefetch at session start.** The Claude Code and Codex integrations start that one-shot refresh when a session opens, so the first question normally finds fresh data. Genius's 15-minute background sweep becomes a tier 2 refresh: 0.5 s per student instead of about 5 s.
+- **Prefetch task packets.** After a sync, the refresh child also fetches the task packet (Decision 4) for up to 10 items due in the next 72 hours, about 2 requests each, so `show` on the work the student is most likely to start costs nothing.
+- **Fewer turns.** A model turn costs seconds, far more than any request. The task packet replaces find, show and get; the opt-in session-start brief answers "what is due" with no tool call at all. It costs about 400 tokens per session, which is why it is opt-in.
+
+**Ask Canvas for less work.**
+
+- Per-course queries, 8 to 12 at once, dropping to 1 when `X-Rate-Limit-Remaining` falls under 300 (as today). Measured request cost was 0.05 to 1.25 units of a 700-unit bucket, so a 35-request check is far from the limit.
+- Assignments and submissions in separate queries, because Canvas answers them in parallel.
+- The full sync leaves out `grade`, `gradeHidden` and `unreadCommentCount`. Tier 2 fetches them for the few submissions that changed. A grade the teacher has not posted still reads correctly without `gradeHidden`: Canvas returns no score for it, and today's state rule already shows such an item as submitted, not graded.
+- Large courses request all their pages at once using offset cursors, sized from the previous run's count. Cursor format is a Canvas implementation detail, so each page overlaps the next by one item: if the overlapping ids disagree, or Canvas rejects a computed cursor, that course falls back to page-by-page.
+- Course ids are remembered, so a refresh does not wait for the course list. The list is re-read in parallel with everything else, and a changed list triggers tier 4 for the new courses only.
+- Connections are kept alive and sized to the concurrency, and opened while saved data loads.
+
+**Keep incremental refresh honest.**
+
+- The `updatedSince` value comes from Canvas's clock (the `Date` header of the previous sync) minus a two-minute overlap, never the local clock.
+- To verify on the mock and live before relying on them: whether publishing an assignment creates submission rows (tier 2 would then see new assignments), whether a due-date change touches submissions, and whether a due date passing changes anything at all. Until verified, an unsubmitted item whose due date passed since the last sync is refetched by id, and tier 3 runs every 30 minutes regardless.
+- Removed or unpublished assignments are found by comparing the full id set from a tier 3 scan, and only for courses whose scan completed.
+- A course whose refresh fails becomes a gap; its older data is shown with its age.
+- The first sync after an upgrade or a store format change records no changes.
+- The mock gains tests for each rule above, and for GraphQL pagination, which it cannot exercise today.
+
+**Other caches and storage.**
 
 | Part | Behaviour |
 |---|---|
-| Cold | courses, planner, profile and inbox in parallel; then one GraphQL query per course, 4 to 6 at once, dropping to 1 when the rate-limit header runs low (as today) |
-| Refresh | per course, one small query: every assignment `_id updatedAt`, plus submissions with `updatedSince`. Refetch only assignments whose `updatedAt` moved. Full resync at most hourly, on `--fresh`, and when the course list changes |
-| Detail cache | assignment detail keyed by assignment `updatedAt` and submission update time, with a 15-minute limit because rubric or file edits may not move `updatedAt`; `--fresh` bypasses it |
+| Detail cache | task packets keyed by assignment `updatedAt` and submission update time, kept at most 15 minutes because rubric or file edits may not move `updatedAt`; `--fresh` bypasses it |
 | Capability cache | remember for 24 hours that a course's Files, Pages or Modules returned 403/404; `find` searches saved data first |
-| Store | a `Store` trait (get and put named blobs). The CLI default is one file per source plus a small cursor file. Genius passes its own SQLite. No SQLite dependency here |
+| Store | a `Store` trait (get and put named blobs). The CLI default is one file per source plus a small cursor file, so a read that only advances a cursor rewrites a few bytes. Genius passes its own SQLite. No SQLite dependency here |
 | Course filter | sync takes the list of courses to read, so a host never fetches courses a student excluded |
 
-Rules that keep incremental sync honest:
+**Considered and rejected.**
 
-- The `updatedSince` value comes from Canvas's clock (the response `Date` header of the previous sync) minus an overlap, never the local clock.
-- Canvas works out `missing` and `late` when asked, so a due date passing does not touch the submission (to verify on the mock and live). Any unsubmitted item whose due date passed since the last sync is refetched by id.
-- Removed and unpublished assignments are detected by comparing the full id set from the scan, and only for courses whose scan completed.
-- A course whose scan fails becomes a gap. Its older data is shown as older, with its age.
-- The first sync after an upgrade, or after a store format change, records no changes.
-- The mock gains tests for each case above, and for GraphQL pagination, which it cannot exercise today.
+- HTTP/2 multiplexing: it needs an async HTTP stack, and a pool of kept-alive HTTP/1.1 connections already gives the parallelism.
+- A binary snapshot format: saved-data commands already take 3 ms, so at most about 1 ms could be saved.
+- A resident daemon holding data in memory: a one-shot refresh child gives the same "never wait" result with nothing left running.
+- The calendar feed and the planner as replacements for the assignment list: slower or incomplete, as measured above.
 
 ### Decision 4: commands built around the real jobs
 
@@ -217,11 +267,11 @@ There is no hosted CI, so every gate is run locally before the phase is called d
 | Phase | Work | Gate |
 |---|---|---|
 | P0 | Housekeeping: revoke the Canvas token that was pasted into a chat. Check what the October secret alert pointed at (the token-shaped strings in history look like test fixtures) and rewrite history only if a real token is confirmed. Add credential file patterns to `.gitignore`. One version string. Correct the README counts (4.66 MB, 118 lockfile packages) | secret scan clean; versions agree |
-| P1 | On today's code: per-course parallel GraphQL; Decision 2's view rules for `due` and the brief | tests pass; cold `brief` re-measured; the on-paper case from section 2 is listed |
+| P1 | On today's code: per-course parallel queries with assignments and submissions split, the lean field set, remembered course ids; Decision 2's view rules for `due` and the brief | tests pass; cold `brief` 2.5 s or less on the measured account; the on-paper case from section 2 is listed |
 | P2 | Safety net: golden-output tests for every command against the mock; mock pagination; direct tests for redaction, SSRF and commit | goldens pass on P1 code |
 | P3 | Restructure with no behaviour change: format first without renaming, split into modules, rename last; `[lib]` plus `cli` feature | goldens identical; warm start and binary size within 10% |
 | P4 | Genius surface: `Origins`, `Sealer`, `announcements`, `Store`, course filter, `canvas::changes`, `canvas::mock`, `genius_compat` test, Windows test run | Genius builds and passes its suite against a commit of this repo |
-| P5 | Incremental refresh, detail cache, capability cache, per-source store | section 1 targets met and published; incremental-sync mock tests pass |
+| P5 | Freshness tiers 2 and 3, answer-now-refresh-after, session-start prefetch, task-packet prefetch, offset-cursor pages, detail and capability caches, per-source store | section 1 targets met and published; incremental-sync mock tests pass, including the three "to verify" cases |
 | P6 | Task packet, brief tightening, JSON additions, budgets, help text, token-cost fixture | size targets met; schema tests |
 | P7 | Writes: preview-printing hook, `writes::run`, group and attachment warnings | `tests/writes.rs` extended; Unknown never replays |
 | P8 | agents.rs tool (in that repo); Genius drops its patches and mock copy | both host suites green |
@@ -242,7 +292,7 @@ The error codes, exit codes and `FIX` text; the prepare-then-commit state machin
 
 ## 9. Not in this plan
 
-No daemon or background process. No async runtime. No SQLite in this repo. No MCP server: the 1.1 server cost about 9 KB of schemas per session, and agents.rs asks for approval on every MCP call unless the server is trusted. No what-if grade calculator. No browser automation, quiz taking or deletes. No hosted multi-user features beyond a per-call handle; multi-user use needs school or Instructure approval (`SECURITY.md`).
+No daemon or resident process; the only background work is a one-shot refresh child that exits when done. No async runtime. No SQLite in this repo. No MCP server: the 1.1 server cost about 9 KB of schemas per session, and agents.rs asks for approval on every MCP call unless the server is trusted. No what-if grade calculator. No browser automation, quiz taking or deletes. No hosted multi-user features beyond a per-call handle; multi-user use needs school or Instructure approval (`SECURITY.md`).
 
 ## 10. Decisions for the owner
 
@@ -250,3 +300,5 @@ No daemon or background process. No async runtime. No SQLite in this repo. No MC
 2. **Reconnect.** Accept that each Genius student reconnects Canvas once, because tokens sealed by the lost revision cannot be read?
 3. **agents.rs.** Replace its raw `canvas` tool with the library-backed one, and stop putting the token in sandbox shells?
 4. **Windows.** Is Windows a tested platform for the CLI too, or only for the library Genius builds?
+5. **Answer now, refresh after.** Make it the default (recommended), or opt-in? It means an agent may answer from data up to an hour old, always labelled with its age.
+6. **Session-start brief.** Offer the opt-in hook that puts a short brief in every new session (about 400 tokens each time)?
