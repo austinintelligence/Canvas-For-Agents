@@ -1,1 +1,21 @@
-{"name":"canvas-lms","version":"2.0.0","description":"Student Canvas LMS via the fast canvas CLI: due work, grades, changes, assignment details, files, previewed approved submissions. Skill, /canvas-lms:brief, hooks that ask before writes.","author":{"name":"Canvas for Agents contributors","url":"https://github.com/austinintelligence/Canvas-For-Agents"},"homepage":"https://github.com/austinintelligence/Canvas-For-Agents","repository":"https://github.com/austinintelligence/Canvas-For-Agents","license":"MIT","keywords":["canvas","lms","instructure","education","students","cli"]}
+{
+  "name": "canvas-lms",
+  "version": "3.0.0-dev",
+  "description": "Find what’s due, open Canvas LMS assignments and verify submissions. Requires the canvas CLI. Writes need explicit approval.",
+  "author": {
+    "name": "Canvas for Agents contributors",
+    "url": "https://github.com/austinintelligence/Canvas-For-Agents"
+  },
+  "homepage": "https://github.com/austinintelligence/Canvas-For-Agents",
+  "repository": "https://github.com/austinintelligence/Canvas-For-Agents",
+  "license": "MIT",
+  "keywords": [
+    "canvas",
+    "lms",
+    "instructure",
+    "education",
+    "students",
+    "cli"
+  ],
+  "icon": "./assets/canvas-icon.png"
+}

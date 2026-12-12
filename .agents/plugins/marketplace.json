@@ -1,1 +1,22 @@
-{"name":"canvas-for-agents","owner":{"name":"Canvas for Agents contributors","url":"https://github.com/austinintelligence/Canvas-For-Agents"},"plugins":[{"name":"canvas-lms","source":{"source":"local","path":"./"},"description":"A student's Canvas LMS through the canvas CLI.","category":"Education","policy":{"installation":"AVAILABLE","authentication":"NONE"}}]}
+{
+  "name": "canvas-for-agents",
+  "owner": {
+    "name": "Canvas for Agents contributors",
+    "url": "https://github.com/austinintelligence/Canvas-For-Agents"
+  },
+  "plugins": [
+    {
+      "name": "canvas-lms",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "description": "Find what’s due, open Canvas LMS assignments and verify submissions. Requires the canvas CLI. Writes need explicit approval.",
+      "category": "Education",
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "NONE"
+      }
+    }
+  ]
+}

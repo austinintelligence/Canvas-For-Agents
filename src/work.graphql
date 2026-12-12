@@ -1,0 +1,16 @@
+query Work($ids: [ID!]!, $me: ID!) {
+  courses(ids: $ids) {
+    _id
+    assignmentsConnection(filter: {gradingPeriodId: null}, first: 100) {
+      pageInfo { hasNextPage endCursor }
+      nodes { _id name dueAt lockAt unlockAt submissionTypes published pointsPossible }
+    }
+    submissionsConnection(
+      filter: {states: [unsubmitted, submitted, pending_review, graded]}
+      studentIds: [$me], first: 100
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes { assignmentId state submittedAt cachedDueDate missing excused }
+    }
+  }
+}

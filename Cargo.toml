@@ -1,9 +1,9 @@
 [package]
 name = "canvas-lms-agent"
-version = "2.0.0-dev"
+version = "3.0.0-dev"
 edition = "2024"
 rust-version = "1.89"
-description = "A student's Canvas LMS for AI agents: one fast CLI with a local academic snapshot, built for Claude Code, Codex, and OpenClaw."
+description = "Canvas LMS for AI agents. Find coursework, open assignment details and verify live evidence from Rust, a CLI or a persistent JSON session."
 license = "MIT"
 repository = "https://github.com/austinintelligence/Canvas-For-Agents"
 default-run = "canvas"
@@ -22,6 +22,13 @@ serde_json = "1.0"
 sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 url = "2.5"
+
+rusqlite = { version = "0.37", features = ["bundled"] }
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1","json","tokio"] }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread","net","sync","time"] }
+
+[features]
+hosted = ["dep:tokio","dep:axum"]
 
 [profile.release]
 codegen-units = 1
