@@ -1,0 +1,14 @@
+query FirstWork($self: ID!, $start: ISO8601DateTime!, $end: ISO8601DateTime!, $limit: Int!) {
+  legacyNode(_id: $self, type: User) {
+    ... on User {
+      _id
+      courseWorkSubmissionsConnection(first: $limit, startDate: $start, endDate: $end, includeNoDueDate: true) {
+        nodes {
+          cachedDueDate
+          assignment { _id name dueAt submissionTypes course { name } }
+        }
+        pageInfo { hasNextPage }
+      }
+    }
+  }
+}

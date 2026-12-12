@@ -1,0 +1,24 @@
+# Canvas for Agents
+
+> Student Canvas LMS access through a Rust CLI, private JSON lines and an optional read gateway. The agent protocol is canvas.agent.v1.
+
+## Install
+
+- [Install with an agent](README.md#install-with-an-agent)
+- [Platform prerequisites and account setup](docs/guide.md)
+- [Agent instructions](skills/canvas-lms/SKILL.md)
+
+## Integrate
+
+- [Tool definitions](docs/tools.json)
+- [Protocol, limits and gateway](docs/agent.md)
+- [Python session](examples/session.py)
+- [CLI reference](docs/reference.md)
+
+## Maintain
+
+- [Contributor instructions](AGENTS.md)
+- [Security and reporting](SECURITY.md)
+- [Design](docs/architecture.md)
+- [Measurements](docs/measurements.md)
+- [Migration](docs/plan-v3.md)

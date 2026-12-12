@@ -9,3 +9,14 @@
 
 # Local agent worktrees
 /.claude/worktrees/
+
+# Private connection and operator grants
+token.txt
+private-grants.json
+credentials.json
+profiles.json
+snapshot.json
+*.sqlite*
+*.db-wal
+*.db-shm
+__pycache__/
